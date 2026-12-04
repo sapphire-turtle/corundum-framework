@@ -7,6 +7,7 @@ Type=simple
 ExecStart=/usr/bin/sapphire-agent server run
 Restart=on-failure
 RestartSec=5
+KillMode=mixed
 
 [Install]
 WantedBy=default.target
