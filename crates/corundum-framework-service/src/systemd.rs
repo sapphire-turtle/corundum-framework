@@ -53,6 +53,11 @@ pub fn render_unit(spec: &ServiceSpec, ctx: &InstallContext) -> String {
     ));
     unit.push_str("Restart=on-failure\n");
     unit.push_str("RestartSec=5\n");
+    // A stop signals the server alone; the rest of the unit is killed once it has exited.
+    // An AppImage's FUSE mount lives in a process of its own beside the server, and with
+    // the default it was signalled together with it: the mount went first, and the server
+    // died of SIGBUS paging in its shutdown code.
+    unit.push_str("KillMode=mixed\n");
     unit.push_str("\n[Install]\n");
     unit.push_str("WantedBy=default.target\n");
     unit
