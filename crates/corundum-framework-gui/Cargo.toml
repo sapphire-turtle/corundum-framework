@@ -134,7 +134,7 @@ corundum-framework-platform = { version = "0.13.2", path = "../corundum-framewor
 # eframe's default features, less `wayland`: since 0.37 it turns on arboard's Wayland
 # clipboard, which arboard pulls in on iOS too and which does not build there. The other
 # targets get the full default from the entry below.
-eframe = { version = "0.37", optional = true, default-features = false, features = [
+eframe = { version = "0.38", optional = true, default-features = false, features = [
     "accesskit",
     "clipboard",
     "default_fonts",
@@ -160,9 +160,9 @@ corundum-framework-keys = { version = "0.13.2", path = "../corundum-framework-ke
 corundum-framework-update = { version = "0.13.2", path = "../corundum-framework-update", optional = true, default-features = false }
 # The app's own package's updater, for its row in the update panel (`package`).
 corundum-framework-package = { version = "0.13.2", path = "../corundum-framework-package", optional = true }
-egui = "0.37"
+egui = "0.38"
 # The SVG loader for the bundled Lucide icons (assets/icons), and for the apps' own.
-egui_extras = { version = "0.37", default-features = false, features = ["svg"] }
+egui_extras = { version = "0.38", default-features = false, features = ["svg"] }
 # The translations (i18n): Fluent messages, and matching the user's languages to them.
 fluent-bundle = "0.16"
 fluent-langneg = "0.14"
