@@ -66,6 +66,59 @@ pub trait ServiceManager {
     }
 }
 
+/// Decode a console program's output.
+///
+/// `schtasks` and the other console programs write in the console's code page — CP932 on a
+/// Japanese Windows, CP437 on an English one — not UTF-8, so reading their bytes as UTF-8
+/// turns a localised error into replacement characters. On Windows the bytes are converted
+/// from the OEM code page (`GetOEMCP`) with `MultiByteToWideChar`, which passes bytes that
+/// are already valid UTF-8 through unchanged and replaces only what it cannot map. The
+/// conversion's own failure falls back to the lossy UTF-8 read, which is at least as good
+/// as what every previous version did.
+#[cfg(windows)]
+fn decode_console_output(bytes: &[u8]) -> String {
+    use windows_sys::Win32::Globalization::{CP_ACP, CP_OEMCP, MultiByteToWideChar};
+    use windows_sys::Win32::System::Console::GetOEMCP;
+    let code_page = unsafe { GetOEMCP() };
+    let code_page = if code_page == 0 { CP_ACP } else { code_page };
+    let wide_length = unsafe {
+        MultiByteToWideChar(
+            code_page,
+            MB_ERR_INVALID_CHARS,
+            bytes.as_ptr(),
+            bytes.len() as i32,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if wide_length == 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let mut wide = vec![0u16; wide_length as usize];
+    let written = unsafe {
+        MultiByteToWideChar(
+            code_page,
+            MB_ERR_INVALID_CHARS,
+            bytes.as_ptr(),
+            bytes.len() as i32,
+            wide.as_mut_ptr(),
+            wide_length,
+        )
+    };
+    if written == 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    String::from_utf16_lossy(&wide)
+}
+
+#[cfg(windows)]
+const MB_ERR_INVALID_CHARS: i32 = 0x0000_0008;
+
+#[cfg(not(windows))]
+fn decode_console_output(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
 /// The real service manager: real files, real commands.
 ///
 /// Only [`install`], [`uninstall`] and [`status`] construct it — the CLI in an app does —
@@ -99,11 +152,11 @@ impl ServiceManager for SystemManager {
         }
         let output = process.output()?;
         if output.status.success() {
-            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+            Ok(decode_console_output(&output.stdout))
         } else {
             Err(Error::Manager(format!(
                 "{program} failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
+                decode_console_output(&output.stderr).trim()
             )))
         }
     }
@@ -1586,5 +1639,16 @@ mod tests {
             .run(&spec(), &linux(), &manager)
             .unwrap_err();
         assert!(err.to_string().contains("enable"), "{err}");
+    }
+
+    #[test]
+    fn console_output_that_is_valid_utf8_survives_decoding() {
+        // What a PowerShell-based command or a UTF-8 console program returns: the Windows
+        // decoding passes it through unchanged, so this is the invariant the fix keeps.
+        assert_eq!(decode_console_output("Ready\n".as_bytes()), "Ready\n");
+        assert_eq!(
+            decode_console_output("タスクの実行が完了しました。".as_bytes()),
+            "タスクの実行が完了しました。"
+        );
     }
 }
