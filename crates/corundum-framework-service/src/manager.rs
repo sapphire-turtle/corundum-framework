@@ -111,9 +111,14 @@ fn decode_console_output(bytes: &[u8]) -> String {
 }
 
 // The one Win32 call `Win32_Globalization` does not carry: the console code page lives in
-// `Win32_System_Console`, and linking the function directly keeps that feature off.
+// `Win32_System_Console`, and the link is declared here rather than enabling that feature.
+// The signature matches windows-sys 0.61's own `Win32::System::Console::GetOEMCP`
+// (kernel32.dll, `-> u32`); if a windows-sys upgrade ever exports it, prefer the import.
 #[cfg(windows)]
-windows_sys::windows_link!("kernel32.dll" "system" fn GetOEMCP() -> u32);
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetOEMCP() -> u32;
+}
 
 #[cfg(windows)]
 const MB_ERR_INVALID_CHARS: windows_sys::Win32::Globalization::MULTI_BYTE_TO_WIDE_CHAR_FLAGS = 8;
