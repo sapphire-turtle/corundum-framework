@@ -227,6 +227,11 @@ impl KeyStore {
     }
 
     /// Give a key a new token, keeping its id; the old token stops working.
+    ///
+    /// A key whose profile the app no longer offers can still be rotated: the new token
+    /// is valid and the key authenticates, but the app resolves its profile to nothing
+    /// and refuses every request with it (403). Rotate such a key, or retire it and add
+    /// a new one under a profile that exists.
     pub fn rotate(&mut self, selector: &str) -> Result<(Key, Token)> {
         let token = Token::generate(&self.prefix);
         let key = self.change(selector, |k| {
