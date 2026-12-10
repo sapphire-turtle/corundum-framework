@@ -30,7 +30,10 @@ libc = "0.2"
 
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dev-dependencies]
 tempfile = "3"
+
 # Console commands (`schtasks`) write their output in the console's code page, not UTF-8;
-# `SystemManager::run` decodes that output with `MultiByteToWideChar`.
+# `SystemManager::run` decodes that output with `MultiByteToWideChar`. `GetOEMCP` itself
+# is linked in the crate (it lives in `Win32_System_Console`) rather than enabled as a
+# feature, so only `Win32_Globalization` is needed.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Globalization", "Win32_System_Console"] }
+windows-sys = { version = "0.61", features = ["Win32_Globalization"] }

@@ -77,8 +77,7 @@ pub trait ServiceManager {
 /// as what every previous version did.
 #[cfg(windows)]
 fn decode_console_output(bytes: &[u8]) -> String {
-    use windows_sys::Win32::Globalization::{CP_ACP, CP_OEMCP, MultiByteToWideChar};
-    use windows_sys::Win32::System::Console::GetOEMCP;
+    use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
     let code_page = unsafe { GetOEMCP() };
     let code_page = if code_page == 0 { CP_ACP } else { code_page };
     let wide_length = unsafe {
@@ -111,8 +110,13 @@ fn decode_console_output(bytes: &[u8]) -> String {
     String::from_utf16_lossy(&wide)
 }
 
+// The one Win32 call `Win32_Globalization` does not carry: the console code page lives in
+// `Win32_System_Console`, and linking the function directly keeps that feature off.
 #[cfg(windows)]
-const MB_ERR_INVALID_CHARS: i32 = 0x0000_0008;
+windows_sys::windows_link!("kernel32.dll" "system" fn GetOEMCP() -> u32);
+
+#[cfg(windows)]
+const MB_ERR_INVALID_CHARS: windows_sys::Win32::Globalization::MULTI_BYTE_TO_WIDE_CHAR_FLAGS = 8;
 
 #[cfg(not(windows))]
 fn decode_console_output(bytes: &[u8]) -> String {
