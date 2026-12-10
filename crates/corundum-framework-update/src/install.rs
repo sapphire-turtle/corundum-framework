@@ -301,31 +301,163 @@ pub fn install(
     Ok(())
 }
 
+/// How many attempts in a row may end without the download getting further before it is
+/// given up.
+#[cfg(feature = "self-update")]
+const DOWNLOAD_ATTEMPTS: u32 = 5;
+
+/// The wait before the first retry; it doubles with each failed attempt in a row.
+#[cfg(feature = "self-update")]
+const RETRY_DELAY: Duration = if cfg!(test) {
+    Duration::from_millis(10)
+} else {
+    Duration::from_secs(1)
+};
+
+/// Why one attempt at a download ended early.
+#[cfg(feature = "self-update")]
+enum Attempt {
+    /// It may work when tried again: the connection broke, timed out or the server failed.
+    Retry(Error),
+    /// Trying again will not help.
+    Fatal(Error),
+}
+
 /// Download `url`, refusing anything larger than [`MAX_DOWNLOAD`].
+///
+/// A download cut off on the way is tried again, asking only for the part still missing
+/// (an HTTP range) so a slow connection gets further each time; a server that does not
+/// honour the range sends the whole file again. It is given up after [`DOWNLOAD_ATTEMPTS`]
+/// attempts in a row that bring nothing new.
 #[cfg(feature = "self-update")]
 async fn download(client: &reqwest::Client, url: &str) -> Result<Vec<u8>> {
-    let response = client
-        .get(url)
-        .timeout(DOWNLOAD_TIMEOUT)
+    let mut body = Vec::new();
+    let mut furthest = 0;
+    let mut failures = 0;
+    loop {
+        let error = match fetch(client, url, &mut body).await {
+            Ok(()) => return Ok(body),
+            Err(Attempt::Fatal(e)) => return Err(e),
+            Err(Attempt::Retry(e)) => e,
+        };
+        if body.len() > furthest {
+            furthest = body.len();
+            failures = 0;
+        }
+        failures += 1;
+        if failures >= DOWNLOAD_ATTEMPTS {
+            return Err(Error::Http(format!(
+                "{error} (gave up after {failures} attempts without progress)"
+            )));
+        }
+        let delay = RETRY_DELAY * 2u32.pow(failures - 1);
+        tracing::warn!(
+            "{error}; retrying in {delay:?} from byte {} ({failures}/{DOWNLOAD_ATTEMPTS})",
+            body.len()
+        );
+        tokio::time::sleep(delay).await;
+    }
+}
+
+/// One attempt at downloading `url`, appending to `body` what an earlier attempt left off
+/// at. `body` is emptied when the server sends the file from its start.
+#[cfg(feature = "self-update")]
+async fn fetch(
+    client: &reqwest::Client,
+    url: &str,
+    body: &mut Vec<u8>,
+) -> std::result::Result<(), Attempt> {
+    use reqwest::StatusCode;
+    let failed = |e: &dyn std::fmt::Display| Error::Http(format!("downloading {url}: {e}"));
+    let mut request = client.get(url).timeout(DOWNLOAD_TIMEOUT);
+    if !body.is_empty() {
+        request = request.header(reqwest::header::RANGE, format!("bytes={}-", body.len()));
+    }
+    let mut response = request
         .send()
         .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(|e| Error::Http(format!("downloading {url}: {e}")))?;
-    if response.content_length().is_some_and(|n| n > MAX_DOWNLOAD) {
-        return Err(Error::Http(format!(
-            "{url} is larger than {MAX_DOWNLOAD} bytes"
-        )));
+        .map_err(|e| Attempt::Retry(failed(&e)))?;
+    let status = response.status();
+    if status == StatusCode::RANGE_NOT_SATISFIABLE {
+        body.clear();
+        return Err(Attempt::Retry(failed(&"the server refused to resume")));
     }
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|e| Error::Http(format!("downloading {url}: {e}")))?;
-    if bytes.len() as u64 > MAX_DOWNLOAD {
-        return Err(Error::Http(format!(
-            "{url} is larger than {MAX_DOWNLOAD} bytes"
-        )));
+    if let Err(e) = response.error_for_status_ref() {
+        let transient = status.is_server_error()
+            || status == StatusCode::REQUEST_TIMEOUT
+            || status == StatusCode::TOO_MANY_REQUESTS;
+        let e = failed(&e);
+        return Err(if transient {
+            Attempt::Retry(e)
+        } else {
+            Attempt::Fatal(e)
+        });
     }
-    Ok(bytes.to_vec())
+    let total = if status == StatusCode::PARTIAL_CONTENT {
+        match content_range(&response) {
+            Some((start, total)) if start == body.len() as u64 => total,
+            _ => {
+                body.clear();
+                return Err(Attempt::Retry(failed(
+                    &"the server resumed at another byte",
+                )));
+            }
+        }
+    } else {
+        body.clear();
+        response.content_length()
+    };
+    let too_large = || {
+        Attempt::Fatal(Error::Http(format!(
+            "{url} is larger than {MAX_DOWNLOAD} bytes"
+        )))
+    };
+    if total.is_some_and(|n| n > MAX_DOWNLOAD) {
+        return Err(too_large());
+    }
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                body.extend_from_slice(&chunk);
+                if body.len() as u64 > MAX_DOWNLOAD {
+                    return Err(too_large());
+                }
+            }
+            Ok(None) => break,
+            Err(e) => return Err(Attempt::Retry(failed(&e))),
+        }
+    }
+    match total {
+        Some(total) if (body.len() as u64) < total => Err(Attempt::Retry(failed(&format!(
+            "the connection ended after {} of {total} bytes",
+            body.len()
+        )))),
+        Some(total) if body.len() as u64 > total => {
+            body.clear();
+            Err(Attempt::Retry(failed(&format!(
+                "more than the {total} bytes announced"
+            ))))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The first byte and the whole length a `206 Partial Content` response's `Content-Range`
+/// names: `bytes <first>-<last>/<length or *>`.
+#[cfg(feature = "self-update")]
+fn content_range(response: &reqwest::Response) -> Option<(u64, Option<u64>)> {
+    let value = response
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)?
+        .to_str()
+        .ok()?;
+    let (range, total) = value.strip_prefix("bytes ")?.split_once('/')?;
+    let start = range.split_once('-')?.0.trim().parse().ok()?;
+    let total = match total.trim() {
+        "*" => None,
+        n => Some(n.parse().ok()?),
+    };
+    Some((start, total))
 }
 
 /// Download `release`'s file for this machine, the one `source` names with
@@ -953,6 +1085,115 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(matches!(err, Error::NoAsset(_)), "{err}");
+        }
+
+        /// Serve `respond(request, n)` on a loopback port, the raw response to the `n`th
+        /// request (from 0), and close the connection after it: a response that announces
+        /// more bytes than it holds is one cut off on the way. Returns the URL and the count
+        /// of requests served.
+        async fn serve_raw(
+            respond: impl Fn(&str, usize) -> Vec<u8> + Send + 'static,
+        ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+            use std::sync::atomic::Ordering;
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/file", listener.local_addr().unwrap());
+            let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let served = count.clone();
+            tokio::spawn(async move {
+                loop {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut buf = vec![0u8; 8192];
+                    let n = socket.read(&mut buf).await.unwrap();
+                    let request = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                    let response = respond(&request, served.fetch_add(1, Ordering::SeqCst));
+                    socket.write_all(&response).await.unwrap();
+                    socket.shutdown().await.ok();
+                }
+            });
+            (url, count)
+        }
+
+        /// A response of `status` with `headers` announcing `length` bytes and holding `body`.
+        fn raw(status: &str, headers: &str, length: usize, body: &[u8]) -> Vec<u8> {
+            let mut out = format!(
+                "HTTP/1.1 {status}\r\ncontent-length: {length}\r\nconnection: close\r\n{headers}\r\n"
+            )
+            .into_bytes();
+            out.extend_from_slice(body);
+            out
+        }
+
+        const FILE: &[u8] = b"0123456789abcdefghij";
+
+        #[tokio::test]
+        async fn a_cut_off_download_resumes_where_it_stopped() {
+            let (url, count) = serve_raw(|request, n| {
+                let len = FILE.len();
+                match n {
+                    0 => {
+                        assert!(!request.contains("range:"), "{request}");
+                        raw("200 OK", "", len, &FILE[..8])
+                    }
+                    1 => {
+                        assert!(request.contains("range: bytes=8-"), "{request}");
+                        let head = format!("content-range: bytes 8-{}/{len}\r\n", len - 1);
+                        raw("206 Partial Content", &head, len - 8, &FILE[8..14])
+                    }
+                    _ => {
+                        assert!(request.contains("range: bytes=14-"), "{request}");
+                        let head = format!("content-range: bytes 14-{}/{len}\r\n", len - 1);
+                        raw("206 Partial Content", &head, len - 14, &FILE[14..])
+                    }
+                }
+            })
+            .await;
+            let client = crate::client("test/0.0.0").unwrap();
+            assert_eq!(download(&client, &url).await.unwrap(), FILE);
+            assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 3);
+        }
+
+        #[tokio::test]
+        async fn a_server_ignoring_the_range_sends_the_file_again() {
+            let (url, _) = serve_raw(|_, n| match n {
+                0 => raw("200 OK", "", FILE.len(), &FILE[..5]),
+                _ => raw("200 OK", "", FILE.len(), FILE),
+            })
+            .await;
+            let client = crate::client("test/0.0.0").unwrap();
+            assert_eq!(download(&client, &url).await.unwrap(), FILE);
+        }
+
+        #[tokio::test]
+        async fn a_server_error_is_retried() {
+            let (url, _) = serve_raw(|_, n| match n {
+                0 => raw("503 Service Unavailable", "", 0, b""),
+                _ => raw("200 OK", "", FILE.len(), FILE),
+            })
+            .await;
+            let client = crate::client("test/0.0.0").unwrap();
+            assert_eq!(download(&client, &url).await.unwrap(), FILE);
+        }
+
+        #[tokio::test]
+        async fn a_missing_file_is_not_retried() {
+            let (url, count) = serve_raw(|_, _| raw("404 Not Found", "", 0, b"")).await;
+            let client = crate::client("test/0.0.0").unwrap();
+            let err = download(&client, &url).await.unwrap_err();
+            assert!(matches!(err, Error::Http(_)), "{err}");
+            assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+
+        #[tokio::test]
+        async fn a_download_that_gets_no_further_is_given_up() {
+            let (url, count) = serve_raw(|_, _| raw("200 OK", "", FILE.len(), &FILE[..5])).await;
+            let client = crate::client("test/0.0.0").unwrap();
+            let err = download(&client, &url).await.unwrap_err();
+            assert!(err.to_string().contains("gave up"), "{err}");
+            assert_eq!(
+                count.load(std::sync::atomic::Ordering::SeqCst),
+                DOWNLOAD_ATTEMPTS as usize
+            );
         }
     }
 }
