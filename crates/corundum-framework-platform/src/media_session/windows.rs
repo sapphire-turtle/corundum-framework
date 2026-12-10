@@ -83,7 +83,8 @@ impl Backend {
         ))?;
         let position_token = controls.PlaybackPositionChangeRequested(&TypedEventHandler::new(
             move |_, args: Ref<'_, PlaybackPositionChangeRequestedEventArgs>| {
-                let to = Duration::from(args.ok()?.RequestedPlaybackPosition()?);
+                let to =
+                    Duration::try_from(args.ok()?.RequestedPlaybackPosition()?).unwrap_or_default();
                 sender.send(MediaEvent::SeekTo(to));
                 Ok(())
             },
@@ -125,7 +126,7 @@ impl Backend {
         }
         self.display.Update()?;
 
-        let length = TimeSpan::from(metadata.duration.unwrap_or_default());
+        let length = TimeSpan::try_from(metadata.duration.unwrap_or_default()).unwrap_or_default();
         self.timeline.SetStartTime(TimeSpan::default())?;
         self.timeline.SetMinSeekTime(TimeSpan::default())?;
         self.timeline.SetEndTime(length)?;
@@ -144,8 +145,9 @@ impl Backend {
             Playback::Paused(_) => MediaPlaybackStatus::Paused,
             Playback::Playing(_) => MediaPlaybackStatus::Playing,
         })?;
-        self.timeline
-            .SetPosition(TimeSpan::from(playback.position().unwrap_or_default()))?;
+        self.timeline.SetPosition(
+            TimeSpan::try_from(playback.position().unwrap_or_default()).unwrap_or_default(),
+        )?;
         self.controls.UpdateTimelineProperties(&self.timeline)
     }
 }
