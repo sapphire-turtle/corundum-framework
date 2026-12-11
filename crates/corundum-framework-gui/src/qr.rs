@@ -112,11 +112,11 @@ mod tests {
     #[test]
     fn a_code_has_its_quiet_zone_and_dark_finders() {
         let image = image("corundum").unwrap();
-        let [width, height] = image.size;
+        let [width, height] = image.resolution();
         assert_eq!(width, height);
         // Version 1 is 21 modules; with the quiet zone on both sides, 29.
         assert_eq!(width, 21 + 2 * QUIET_ZONE);
-        let at = |x: usize, y: usize| image.pixels[y * width + x];
+        let at = |x: usize, y: usize| image.pixels()[y * width + x];
         assert_eq!(at(0, 0), Color32::WHITE);
         assert_eq!(at(QUIET_ZONE - 1, QUIET_ZONE), Color32::WHITE);
         // The top-left finder pattern's corner.
@@ -125,8 +125,8 @@ mod tests {
 
     #[test]
     fn longer_text_takes_a_bigger_code() {
-        let short = image("a").unwrap().size[0];
-        let long = image(&"a".repeat(200)).unwrap().size[0];
+        let short = image("a").unwrap().resolution()[0];
+        let long = image(&"a".repeat(200)).unwrap().resolution()[0];
         assert!(long > short);
     }
 
