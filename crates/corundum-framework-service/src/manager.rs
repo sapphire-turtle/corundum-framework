@@ -1652,9 +1652,20 @@ mod tests {
 
     #[test]
     fn console_output_that_is_valid_utf8_survives_decoding() {
-        // What a PowerShell-based command or a UTF-8 console program returns: the Windows
-        // decoding passes it through unchanged, so this is the invariant the fix keeps.
+        // What a PowerShell-based command or a UTF-8 console program returns. On Windows
+        // the bytes go through `MultiByteToWideChar` in the console's code page, which
+        // does not know UTF-8: a non-ASCII string therefore only round-trips where the
+        // code page happens to map those bytes (and mojibake is the documented failure
+        // mode elsewhere). ASCII — the state words and program output the flows match on
+        // — always passes through, which is the invariant this keeps.
         assert_eq!(decode_console_output("Ready\n".as_bytes()), "Ready\n");
+        assert_eq!(decode_console_output("Running\n".as_bytes()), "Running\n");
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn console_output_that_is_valid_utf8_survives_decoding_everywhere() {
+        // Off Windows the decoder is the lossy UTF-8 read, so any UTF-8 survives.
         assert_eq!(
             decode_console_output("タスクの実行が完了しました。".as_bytes()),
             "タスクの実行が完了しました。"
