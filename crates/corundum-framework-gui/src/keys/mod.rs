@@ -46,8 +46,10 @@ pub enum KeysAnswer {
     Profiles(Vec<Profile>),
     /// A key as it is after a retire or restore.
     Changed(KeyInfo),
-    /// A key just added or rotated, and its token, to show once.
-    WithToken(KeyInfo, Token),
+    /// A key just added, and its token, to show once.
+    Added(KeyInfo, Token),
+    /// A key just rotated, and its new token, to show once.
+    Rotated(KeyInfo, Token),
     /// A request failed; the message is shown to the user.
     Failed(String),
 }
@@ -101,7 +103,7 @@ impl KeysBackend for LocalKeys {
                 profile,
             } => corundum_framework_keys::check_profile(&(self.profiles)(), &profile)
                 .and_then(|()| store.add(&name, description, profile))
-                .map(|(k, t)| KeysAnswer::WithToken(k.info(), t)),
+                .map(|(k, t)| KeysAnswer::Added(k.info(), t)),
             KeysRequest::Retire(id) => store
                 .retire(id.as_str())
                 .map(|k| KeysAnswer::Changed(k.info())),
@@ -110,7 +112,7 @@ impl KeysBackend for LocalKeys {
                 .map(|k| KeysAnswer::Changed(k.info())),
             KeysRequest::Rotate(id) => store
                 .rotate(id.as_str())
-                .map(|(k, t)| KeysAnswer::WithToken(k.info(), t)),
+                .map(|(k, t)| KeysAnswer::Rotated(k.info(), t)),
         };
         self.answers
             .push(answer.unwrap_or_else(|err| KeysAnswer::Failed(err.to_string())));
@@ -152,8 +154,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut b = backend(dir.path());
         b.send(add("admin"));
-        let Ok::<[KeysAnswer; 1], _>([KeysAnswer::WithToken(info, token)]) = b.poll().try_into()
-        else {
+        let Ok::<[KeysAnswer; 1], _>([KeysAnswer::Added(info, token)]) = b.poll().try_into() else {
             panic!("not a token");
         };
         assert_eq!(info.name, "p");

@@ -117,11 +117,17 @@ impl KeysPage {
                     self.profiles = profiles;
                 }
                 KeysAnswer::Changed(_) => self.refresh(),
-                KeysAnswer::WithToken(key, token) => {
-                    // The add went through: clear the form with it.
+                // An add and a rotate both hand back a key and a token, but only the add
+                // came out of the form below, so only it clears it: rotating a key while
+                // the user is half-way through typing a new one must not take theirs away.
+                KeysAnswer::Added(key, token) => {
                     self.name.clear();
                     self.description.clear();
                     self.profile = None;
+                    self.token = Some((key, token));
+                    self.refresh();
+                }
+                KeysAnswer::Rotated(key, token) => {
                     self.token = Some((key, token));
                     self.refresh();
                 }
@@ -196,8 +202,7 @@ impl KeysPage {
                 egui::Button::new(tr!(ui, "corundum-keys-add")),
             )
             .clicked()
-            // The button is enabled only with a profile chosen.
-            && let Some(profile) = self.profile.clone()
+            && let Some(profile) = self.profile.take()
         {
             let description = self.description.trim();
             self.backend.send(KeysRequest::Add {
@@ -389,7 +394,7 @@ mod tests {
         shared
             .borrow_mut()
             .queued
-            .push(KeysAnswer::WithToken(info, token.clone()));
+            .push(KeysAnswer::Rotated(info, token.clone()));
         render([400.0, 600.0], |ui| p.ui(ui));
         assert_eq!(p.shown_token(), Some(token.expose()));
         p.close_token();
@@ -532,11 +537,38 @@ mod tests {
         shared
             .borrow_mut()
             .queued
-            .push(KeysAnswer::WithToken(info, token));
+            .push(KeysAnswer::Added(info, token));
         render([400.0, 600.0], |ui| p.ui(ui));
         assert_eq!(p.name, "", "the add went through: the form is cleared");
         assert_eq!(p.description, "");
         assert!(p.profile.is_none());
+    }
+
+    /// A rotate answers `Rotated` and shows its token the way an add does, but the form is
+    /// the user's: half-typing a new key while rotating an old one must survive it.
+    #[test]
+    fn a_rotate_keeps_the_form() {
+        let (mut p, shared) = page();
+        p.name = "the next key".into();
+        p.description = "a note".into();
+        shared
+            .borrow_mut()
+            .queued
+            .push(KeysAnswer::Profiles(vec![profile("admin", "Admin")]));
+        render([400.0, 600.0], |ui| p.ui(ui));
+        p.profile = Some(ProfileId::new("admin").unwrap());
+        render([400.0, 600.0], |ui| p.ui(ui));
+        assert!(p.can_add());
+        let (info, token) = key("p");
+        shared
+            .borrow_mut()
+            .queued
+            .push(KeysAnswer::Rotated(info, token));
+        render([400.0, 600.0], |ui| p.ui(ui));
+        assert!(p.shown_token().is_some(), "the token still shows");
+        assert_eq!(p.name, "the next key", "a rotate is not the form");
+        assert_eq!(p.description, "a note");
+        assert!(p.profile.is_some());
     }
 
     #[test]

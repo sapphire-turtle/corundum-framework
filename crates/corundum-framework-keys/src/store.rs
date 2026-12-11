@@ -226,12 +226,13 @@ impl KeyStore {
         self.change(selector, |k| k.retired_at = None)
     }
 
-    /// Give a key a new token, keeping its id; the old token stops working.
+    /// Give a key a new token, keeping its id, name, profile and retired flag; the old
+    /// token stops working.
     ///
-    /// A key whose profile the app no longer offers can still be rotated: the new token
-    /// is valid and the key authenticates, but the app resolves its profile to nothing
-    /// and refuses every request with it (403). Rotate such a key, or retire it and add
-    /// a new one under a profile that exists.
+    /// A key whose profile an app no longer offers rotates like any other: the new token
+    /// authenticates and the app still resolves its profile to nothing, so the routes behind
+    /// `require_key` 403 exactly as before. Rotation repairs a leaked token, not a stale
+    /// profile — retire and re-add the key under a profile that exists to fix that.
     pub fn rotate(&mut self, selector: &str) -> Result<(Key, Token)> {
         let token = Token::generate(&self.prefix);
         let key = self.change(selector, |k| {
