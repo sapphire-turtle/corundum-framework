@@ -10,8 +10,8 @@ enum Confirm {
 }
 
 /// The API keys page: the keys (retired ones behind a toggle) with their profiles, a form to
-/// add one with its profile, and per key Retire, Restore and Rotate. Retire and Rotate ask first. A new token is shown in a
-/// dialog, once, and forgotten when the dialog closes.
+/// add one with its profile, and per key Retire, Restore and Rotate. Retire and Rotate ask
+/// first. A new token is shown in a dialog, once, and forgotten when the dialog closes.
 pub struct KeysPage {
     backend: Box<dyn KeysBackend>,
     keys: Vec<KeyInfo>,
@@ -27,6 +27,8 @@ pub struct KeysPage {
     /// The profile chosen in the add form.
     profile: Option<ProfileId>,
     show_retired: bool,
+    /// The strings drawn since the last frame, in order. Only the tests read it.
+    labels: Vec<String>,
 }
 
 /// The label of the profile `id`, if `profiles` has it.
@@ -52,6 +54,7 @@ impl KeysPage {
             description: String::new(),
             profile: None,
             show_retired: false,
+            labels: Vec::new(),
         }
     }
 
@@ -69,6 +72,12 @@ impl KeysPage {
     #[cfg(test)]
     pub(crate) fn keys(&self) -> &[KeyInfo] {
         &self.keys
+    }
+
+    /// The strings the page drew last.
+    #[cfg(test)]
+    pub(crate) fn labels(&self) -> &[String] {
+        &self.labels
     }
 
     /// Whether the add form is complete: a name and a profile.
@@ -108,7 +117,17 @@ impl KeysPage {
                     self.profiles = profiles;
                 }
                 KeysAnswer::Changed(_) => self.refresh(),
-                KeysAnswer::WithToken(key, token) => {
+                // An add and a rotate both hand back a key and a token, but only the add
+                // came out of the form below, so only it clears it: rotating a key while
+                // the user is half-way through typing a new one must not take theirs away.
+                KeysAnswer::Added(key, token) => {
+                    self.name.clear();
+                    self.description.clear();
+                    self.profile = None;
+                    self.token = Some((key, token));
+                    self.refresh();
+                }
+                KeysAnswer::Rotated(key, token) => {
                     self.token = Some((key, token));
                     self.refresh();
                 }
@@ -124,6 +143,7 @@ impl KeysPage {
 
     /// Draw the page.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
+        self.labels.clear();
         self.receive();
         if !self.asked {
             self.asked = true;
@@ -190,8 +210,6 @@ impl KeysPage {
                 description: (!description.is_empty()).then(|| description.to_owned()),
                 profile,
             });
-            self.name.clear();
-            self.description.clear();
         }
     }
 
@@ -214,12 +232,22 @@ impl KeysPage {
             ui.horizontal(|ui| {
                 ui.strong(&key.name);
                 match profile_label(&self.profiles, &key.profile) {
-                    Some(label) => ui.label(label),
-                    None => ui.label(tr!(
-                        ui,
-                        "corundum-keys-profile-unknown",
-                        id = key.profile.as_str()
-                    )),
+                    Some(label) => {
+                        self.labels.push(label.to_owned());
+                        ui.label(label);
+                    }
+                    // Nothing before the profiles arrive: a remote backend's answer is not
+                    // instant, and every key would flash `(unknown)`.
+                    None if self.profiles.is_empty() => {}
+                    None => {
+                        let label = tr!(
+                            ui,
+                            "corundum-keys-profile-unknown",
+                            id = key.profile.as_str()
+                        );
+                        self.labels.push(label.clone());
+                        ui.label(label);
+                    }
                 };
                 if let Some(d) = &key.description {
                     ui.weak(d);
@@ -366,7 +394,7 @@ mod tests {
         shared
             .borrow_mut()
             .queued
-            .push(KeysAnswer::WithToken(info, token.clone()));
+            .push(KeysAnswer::Rotated(info, token.clone()));
         render([400.0, 600.0], |ui| p.ui(ui));
         assert_eq!(p.shown_token(), Some(token.expose()));
         p.close_token();
@@ -467,6 +495,116 @@ mod tests {
             Some("Admin")
         );
         assert_eq!(profile_label(&list, &ProfileId::new("gone").unwrap()), None);
+    }
+
+    #[test]
+    fn a_failed_add_keeps_the_form() {
+        let (mut p, shared) = page();
+        p.name = "p".into();
+        p.description = "  a note  ".into();
+        shared
+            .borrow_mut()
+            .queued
+            .push(KeysAnswer::Profiles(vec![profile("admin", "Admin")]));
+        render([400.0, 600.0], |ui| p.ui(ui));
+        p.profile = Some(ProfileId::new("admin").unwrap());
+        render([400.0, 600.0], |ui| p.ui(ui));
+        assert!(p.can_add());
+        shared
+            .borrow_mut()
+            .queued
+            .push(KeysAnswer::Failed("taken".into()));
+        render([400.0, 600.0], |ui| p.ui(ui));
+        assert_eq!(p.name, "p", "the name survives a failure");
+        assert_eq!(p.description, "  a note  ");
+        assert!(p.profile.is_some(), "the profile survives a failure");
+    }
+
+    #[test]
+    fn a_good_add_clears_the_form() {
+        let (mut p, shared) = page();
+        p.name = "p".into();
+        p.description = "a note".into();
+        shared
+            .borrow_mut()
+            .queued
+            .push(KeysAnswer::Profiles(vec![profile("admin", "Admin")]));
+        render([400.0, 600.0], |ui| p.ui(ui));
+        p.profile = Some(ProfileId::new("admin").unwrap());
+        render([400.0, 600.0], |ui| p.ui(ui));
+        assert!(p.can_add());
+        let (info, token) = key("p");
+        shared
+            .borrow_mut()
+            .queued
+            .push(KeysAnswer::Added(info, token));
+        render([400.0, 600.0], |ui| p.ui(ui));
+        assert_eq!(p.name, "", "the add went through: the form is cleared");
+        assert_eq!(p.description, "");
+        assert!(p.profile.is_none());
+    }
+
+    /// A rotate answers `Rotated` and shows its token the way an add does, but the form is
+    /// the user's: half-typing a new key while rotating an old one must survive it.
+    #[test]
+    fn a_rotate_keeps_the_form() {
+        let (mut p, shared) = page();
+        p.name = "the next key".into();
+        p.description = "a note".into();
+        shared
+            .borrow_mut()
+            .queued
+            .push(KeysAnswer::Profiles(vec![profile("admin", "Admin")]));
+        render([400.0, 600.0], |ui| p.ui(ui));
+        p.profile = Some(ProfileId::new("admin").unwrap());
+        render([400.0, 600.0], |ui| p.ui(ui));
+        assert!(p.can_add());
+        let (info, token) = key("p");
+        shared
+            .borrow_mut()
+            .queued
+            .push(KeysAnswer::Rotated(info, token));
+        render([400.0, 600.0], |ui| p.ui(ui));
+        assert!(p.shown_token().is_some(), "the token still shows");
+        assert_eq!(p.name, "the next key", "a rotate is not the form");
+        assert_eq!(p.description, "a note");
+        assert!(p.profile.is_some());
+    }
+
+    #[test]
+    fn an_unknown_profile_shows_only_once_the_profiles_are_in() {
+        let (mut p, shared) = page();
+        let (a, _) = key("a");
+        // The list first, the profiles later: nothing is drawn for the profile until
+        // they arrive, so no `(unknown)` flash in between.
+        shared.borrow_mut().queued.push(KeysAnswer::List(vec![a]));
+        render([400.0, 600.0], |ui| p.ui(ui));
+        assert!(
+            p.labels().is_empty(),
+            "no profile label before the profiles"
+        );
+        shared
+            .borrow_mut()
+            .queued
+            .push(KeysAnswer::Profiles(vec![profile("admin", "Admin")]));
+        render([400.0, 600.0], |ui| p.ui(ui));
+        assert!(
+            p.labels().iter().all(|l| l != "gone"),
+            "the key names a profile the list does not have"
+        );
+        // A key whose profile is gone, once the profiles are in: `(unknown)`.
+        let mut gone = key("a").0;
+        gone.profile = ProfileId::new("gone").unwrap();
+        shared
+            .borrow_mut()
+            .queued
+            .push(KeysAnswer::List(vec![gone]));
+        render([400.0, 600.0], |ui| p.ui(ui));
+        assert!(
+            p.labels().iter().any(|l| l.contains("gone")),
+            "the gone profile shows as unknown: {:?}",
+            p.labels()
+        );
     }
 
     #[test]
