@@ -36,4 +36,4 @@ tempfile = "3"
 # page with `GetOEMCP`. Both live in `Win32_Globalization` in windows-sys 0.61 (the code page
 # lookup is there, not in `Win32_System_Console`), so that one feature is all this needs.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Globalization"] }
+windows-sys = { version = "0.101", features = ["Win32_Globalization"] }
