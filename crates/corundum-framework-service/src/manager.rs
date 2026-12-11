@@ -66,6 +66,73 @@ pub trait ServiceManager {
     }
 }
 
+/// The code page a console program's output arrives in.
+///
+/// `GetOEMCP` returns the system's current OEM code page — the page a program started without
+/// its own console writes in. A `0` answer would mean the ANSI page, which is what
+/// `MultiByteToWideChar` takes as its own `CodePage` argument anyway (`CP_ACP` *is* `0`), so
+/// the value is passed straight through and needs no guard. The decoder and the round-trip
+/// test both resolve the page here, so the test exercises the production resolution instead
+/// of repeating it.
+#[cfg(windows)]
+fn console_code_page() -> u32 {
+    use windows_sys::Win32::Globalization::GetOEMCP;
+    unsafe { GetOEMCP() }
+}
+
+/// Decode a console program's output.
+///
+/// `schtasks` and the other console programs write in the console's code page — CP932 on a
+/// Japanese Windows, CP437 on an English one — not UTF-8, so reading their bytes as UTF-8
+/// turns a localised error into replacement characters. On Windows the bytes are converted
+/// from the OEM code page ([`console_code_page`]) with `MultiByteToWideChar`.
+///
+/// That conversion is *not* a UTF-8 pass-through: the code page is what it maps, and CP932
+/// or CP437 knows nothing about UTF-8's multi-byte sequences. ASCII — the state words and
+/// the program diagnostics the callers match on — maps identically in every code page in
+/// play, so it comes back unchanged. A program that prints UTF-8 instead is the trade: the
+/// old lossy read decoded its non-ASCII exactly and this decoder mojibakes it, while this
+/// one recovers the OEM output the lossy read mangled on every console. Both call sites read
+/// `schtasks`-family output, which is why the trade is worth it; a UTF-8-printing command
+/// needs per-command encoding knowledge, out of scope here.
+///
+/// The conversion runs without `MB_ERR_INVALID_CHARS` on purpose: with that flag one invalid
+/// byte fails the whole call, so a single unmappable byte would send the entire string to the
+/// lossy fallback. Left off, Windows substitutes per character, so the rest of the line
+/// survives. Only an API failure (`wide_length == 0` or `written == 0` — empty input lands
+/// there too, and yields the empty string either way) falls back to the lossy UTF-8 read.
+#[cfg(windows)]
+fn decode_console_output(bytes: &[u8]) -> String {
+    use windows_sys::Win32::Globalization::MultiByteToWideChar;
+    let code_page = console_code_page();
+    let len = bytes.len().min(i32::MAX as usize) as i32;
+    let wide_length =
+        unsafe { MultiByteToWideChar(code_page, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0) };
+    if wide_length == 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let mut wide = vec![0u16; wide_length as usize];
+    let written = unsafe {
+        MultiByteToWideChar(
+            code_page,
+            0,
+            bytes.as_ptr(),
+            len,
+            wide.as_mut_ptr(),
+            wide_length,
+        )
+    };
+    if written == 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    String::from_utf16_lossy(&wide[..written as usize])
+}
+
+#[cfg(not(windows))]
+fn decode_console_output(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
 /// The real service manager: real files, real commands.
 ///
 /// Only [`install`], [`uninstall`] and [`status`] construct it — the CLI in an app does —
@@ -99,11 +166,11 @@ impl ServiceManager for SystemManager {
         }
         let output = process.output()?;
         if output.status.success() {
-            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+            Ok(decode_console_output(&output.stdout))
         } else {
             Err(Error::Manager(format!(
                 "{program} failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
+                decode_console_output(&output.stderr).trim()
             )))
         }
     }
@@ -1586,5 +1653,114 @@ mod tests {
             .run(&spec(), &linux(), &manager)
             .unwrap_err();
         assert!(err.to_string().contains("enable"), "{err}");
+    }
+
+    /// The invariant the flows depend on: the state words and program output they match on
+    /// are ASCII, and ASCII maps identically in every console code page in play, so it
+    /// survives `decode_console_output` on every platform. Non-ASCII is *not* covered by
+    /// this test and does not survive it on Windows — see the function's doc comment.
+    #[test]
+    fn ascii_console_output_survives_decoding() {
+        assert_eq!(decode_console_output("Ready\n".as_bytes()), "Ready\n");
+        assert_eq!(decode_console_output("Running\n".as_bytes()), "Running\n");
+    }
+
+    /// Off Windows the decoder is the lossy UTF-8 read, so any UTF-8 survives.
+    #[test]
+    #[cfg(not(windows))]
+    fn non_ascii_utf8_survives_decoding_off_windows() {
+        assert_eq!(
+            decode_console_output("タスクの実行が完了しました。".as_bytes()),
+            "タスクの実行が完了しました。"
+        );
+    }
+
+    /// Windows-only round trip through the code page the decoder resolves. Encoding and
+    /// decoding go through the same [`console_code_page`], so the pair agrees by construction
+    /// whatever page the runner reports. Which *characters* that page can represent is the
+    /// runner's business, not the test's: CP437 on an en-US box, CP932 on a Japanese one, so
+    /// every assertion below is written against what `WideCharToMultiByte` reported for the
+    /// running page rather than against a fixed expectation.
+    #[test]
+    #[cfg(windows)]
+    fn output_encoded_in_the_console_code_page_round_trips() {
+        use windows_sys::Win32::Globalization::{WC_NO_BEST_FIT_CHARS, WideCharToMultiByte};
+
+        let code_page = console_code_page();
+
+        /// Encode `text` in `code_page`, reporting whether the page could represent all of it
+        /// (`lpUsedDefaultChar` is set by Windows when it had to substitute for a character).
+        fn encode(code_page: u32, text: &str) -> (Vec<u8>, bool) {
+            let wide: Vec<u16> = text.encode_utf16().collect();
+            let mut used_default = 0i32;
+            let needed = unsafe {
+                WideCharToMultiByte(
+                    code_page,
+                    WC_NO_BEST_FIT_CHARS,
+                    wide.as_ptr(),
+                    wide.len() as i32,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null(),
+                    &mut used_default,
+                )
+            };
+            assert!(
+                needed > 0,
+                "the sizing call must succeed for code page {code_page}"
+            );
+            let mut bytes = vec![0u8; needed as usize];
+            let written = unsafe {
+                WideCharToMultiByte(
+                    code_page,
+                    WC_NO_BEST_FIT_CHARS,
+                    wide.as_ptr(),
+                    wide.len() as i32,
+                    bytes.as_mut_ptr(),
+                    needed,
+                    std::ptr::null(),
+                    &mut used_default,
+                )
+            };
+            assert!(written > 0, "encoding must succeed, got {written}");
+            (bytes, used_default != 0)
+        }
+
+        // One sample per shape the decoder has to survive. `latin1` is representable on the
+        // Western pages (CP437/CP850/CP1252) but not on CP932, `kana` the other way round —
+        // together they cover both kinds of runner, and each assertion adapts to whichever
+        // the page turned out to be.
+        let samples = [
+            ("latin1", "Ready. Task completed. caf\u{e9} na\u{ef}ve"),
+            (
+                "kana",
+                "\u{30bf}\u{30b9}\u{30af}\u{306e}\u{5b9f}\u{884c}\u{304c}\u{5b8c}\u{4e86}\u{3057}\u{307e}\u{3057}\u{305f}\u{3002}",
+            ),
+        ];
+
+        for (name, text) in samples {
+            let (bytes, substituted) = encode(code_page, text);
+            let decoded = decode_console_output(&bytes);
+            assert_eq!(
+                decoded.chars().count(),
+                text.chars().count(),
+                "{name}: every character must come back as one character, in code page {code_page}"
+            );
+            if !substituted {
+                // The page maps the whole string, so the conversion was lossless end to end.
+                assert_eq!(decoded, text, "{name}: a representable string must survive");
+            } else {
+                // It does not: Windows substituted per character, and the decoder must hand
+                // back that same substituted line rather than an empty or truncated string.
+                assert_ne!(
+                    decoded, text,
+                    "{name}: a page that could not map the text must have substituted"
+                );
+                assert!(
+                    !decoded.is_empty(),
+                    "{name}: substitution must not empty the line"
+                );
+            }
+        }
     }
 }
