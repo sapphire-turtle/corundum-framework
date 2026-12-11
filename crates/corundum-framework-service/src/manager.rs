@@ -71,10 +71,20 @@ pub trait ServiceManager {
 /// `schtasks` and the other console programs write in the console's code page — CP932 on a
 /// Japanese Windows, CP437 on an English one — not UTF-8, so reading their bytes as UTF-8
 /// turns a localised error into replacement characters. On Windows the bytes are converted
-/// from the OEM code page (`GetOEMCP`) with `MultiByteToWideChar`, which passes bytes that
-/// are already valid UTF-8 through unchanged and replaces only what it cannot map. The
-/// conversion's own failure falls back to the lossy UTF-8 read, which is at least as good
-/// as what every previous version did.
+/// from the OEM code page (`GetOEMCP`) with `MultiByteToWideChar`.
+///
+/// That conversion is *not* a UTF-8 pass-through: the code page is what it maps, and CP932
+/// or CP437 knows nothing about UTF-8's multi-byte sequences. ASCII — the state words and
+/// the program diagnostics the callers match on — maps identically in every code page in
+/// play, so it comes back unchanged; a UTF-8 program printing non-ASCII under a CP932
+/// console can still mojibake. That is the code page's truth, and it is no worse than the
+/// lossy UTF-8 read it replaces, which mojibaked those bytes on every console.
+///
+/// The conversion runs without `MB_ERR_INVALID_CHARS` on purpose: with that flag one invalid
+/// byte fails the whole call, so a single unmappable byte would send the entire string to the
+/// lossy fallback. Left off, Windows substitutes per character (`U+FFFD`), so the rest of the
+/// line survives. Only a genuine API failure (`wide_length == 0` or `written == 0`) falls
+/// back to the lossy UTF-8 read, which is at least as good as what every previous version did.
 #[cfg(windows)]
 fn decode_console_output(bytes: &[u8]) -> String {
     use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
@@ -83,7 +93,7 @@ fn decode_console_output(bytes: &[u8]) -> String {
     let wide_length = unsafe {
         MultiByteToWideChar(
             code_page,
-            MB_ERR_INVALID_CHARS,
+            0,
             bytes.as_ptr(),
             bytes.len() as i32,
             std::ptr::null_mut(),
@@ -97,7 +107,7 @@ fn decode_console_output(bytes: &[u8]) -> String {
     let written = unsafe {
         MultiByteToWideChar(
             code_page,
-            MB_ERR_INVALID_CHARS,
+            0,
             bytes.as_ptr(),
             bytes.len() as i32,
             wide.as_mut_ptr(),
@@ -119,9 +129,6 @@ fn decode_console_output(bytes: &[u8]) -> String {
 unsafe extern "system" {
     fn GetOEMCP() -> u32;
 }
-
-#[cfg(windows)]
-const MB_ERR_INVALID_CHARS: windows_sys::Win32::Globalization::MULTI_BYTE_TO_WIDE_CHAR_FLAGS = 8;
 
 #[cfg(not(windows))]
 fn decode_console_output(bytes: &[u8]) -> String {
@@ -1650,25 +1657,71 @@ mod tests {
         assert!(err.to_string().contains("enable"), "{err}");
     }
 
+    /// The invariant the flows depend on: the state words and program output they match on
+    /// are ASCII, and ASCII maps identically in every console code page in play, so it
+    /// survives `decode_console_output` on every platform. Non-ASCII is *not* covered by
+    /// this test and does not survive it on Windows — see the function's doc comment.
     #[test]
-    fn console_output_that_is_valid_utf8_survives_decoding() {
-        // What a PowerShell-based command or a UTF-8 console program returns. On Windows
-        // the bytes go through `MultiByteToWideChar` in the console's code page, which
-        // does not know UTF-8: a non-ASCII string therefore only round-trips where the
-        // code page happens to map those bytes (and mojibake is the documented failure
-        // mode elsewhere). ASCII — the state words and program output the flows match on
-        // — always passes through, which is the invariant this keeps.
+    fn ascii_console_output_survives_decoding() {
         assert_eq!(decode_console_output("Ready\n".as_bytes()), "Ready\n");
         assert_eq!(decode_console_output("Running\n".as_bytes()), "Running\n");
     }
 
+    /// Off Windows the decoder is the lossy UTF-8 read, so any UTF-8 survives.
     #[test]
     #[cfg(not(windows))]
-    fn console_output_that_is_valid_utf8_survives_decoding_everywhere() {
-        // Off Windows the decoder is the lossy UTF-8 read, so any UTF-8 survives.
+    fn non_ascii_utf8_survives_decoding_off_windows() {
         assert_eq!(
             decode_console_output("タスクの実行が完了しました。".as_bytes()),
             "タスクの実行が完了しました。"
         );
+    }
+
+    /// Windows-only round trip through the console's own code page. `GetOEMCP()` decides the
+    /// page, so the assertion is written against that page rather than a hardcoded number:
+    /// encode a localised string with `WideCharToMultiByte` in the same page the decoder
+    /// reads with, and it must come back. This is the test that would catch a wrong
+    /// code-page lookup or a wrong flags argument.
+    #[test]
+    #[cfg(windows)]
+    fn output_encoded_in_the_console_code_page_round_trips() {
+        use windows_sys::Win32::Globalization::{CP_ACP, WideCharToMultiByte};
+
+        let code_page = unsafe { GetOEMCP() };
+        let code_page = if code_page == 0 { CP_ACP } else { code_page };
+
+        // What a Japanese console writes for a completed task, plus the ASCII state words
+        // the flows match on — both halves have to survive the round trip.
+        let text = "タスクの実行が完了しました。 Ready";
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let needed = unsafe {
+            WideCharToMultiByte(
+                code_page,
+                0,
+                wide.as_ptr(),
+                wide.len() as i32,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(needed > 0, "the console code page must map the text");
+        let mut bytes = vec![0u8; needed as usize];
+        let written = unsafe {
+            WideCharToMultiByte(
+                code_page,
+                0,
+                wide.as_ptr(),
+                wide.len() as i32,
+                bytes.as_mut_ptr() as *mut u8,
+                needed,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(written > 0, "encoding must succeed, got {written}");
+
+        assert_eq!(decode_console_output(&bytes), text);
     }
 }
