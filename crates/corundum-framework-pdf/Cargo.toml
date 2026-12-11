@@ -13,5 +13,5 @@ categories = ["multimedia::images", "rendering"]
 [dependencies]
 # The default features: `embed-fonts` draws the standard 14 fonts (most generated PDFs embed
 # none of them) for about 270 KB, `embed-cmaps` reads the predefined CJK encodings.
-hayro = "0.9"
+hayro = "0.10"
 thiserror.workspace = true
