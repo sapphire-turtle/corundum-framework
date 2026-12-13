@@ -116,6 +116,35 @@ impl Screen {
         }
     }
 
+    /// Frame after frame until the player plays `content` alone, within [`PLAYS_WITHIN`].
+    ///
+    /// The way to wait for playback: a frame is what lets the player thread publish, so the
+    /// two advance together. Polling the player's state without ever drawing a frame leaves
+    /// the decode thread unscheduled while the deadline runs out.
+    fn wait_playing(
+        &self,
+        preview: &mut AudioPreview,
+        content: &Content,
+        player: &Player<Content>,
+    ) {
+        let start = Instant::now();
+        loop {
+            self.frame(preview, content, player);
+            let state = player.state();
+            if state.queue == [content.clone()]
+                && state.current == Some(0)
+                && state.status == Status::Playing
+            {
+                return;
+            }
+            assert!(
+                start.elapsed() < PLAYS_WITHIN,
+                "not playing: {state:?}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// A click on the label `text`: pressed in one frame, released in the next.
     fn click(
         &self,
@@ -205,22 +234,6 @@ fn wav_bytes(key: &str, name: &str, secs: f32, rate: u32, channels: u16) -> Cont
     Content::bytes(key, name, wav_data(secs, rate, channels))
 }
 
-/// Wait, within [`PLAYS_WITHIN`], for the player to play `content` alone.
-fn wait_playing(player: &Player<Content>, content: &Content) {
-    let start = Instant::now();
-    loop {
-        let state = player.state();
-        if state.queue == [content.clone()]
-            && state.current == Some(0)
-            && state.status == Status::Playing
-        {
-            return;
-        }
-        assert!(start.elapsed() < PLAYS_WITHIN, "not playing: {state:?}");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-}
-
 #[test]
 fn an_audio_file_shows_its_name_and_a_play_button() {
     let dir = tempfile::tempdir().unwrap();
@@ -253,7 +266,7 @@ fn play_replaces_the_queue_with_this_file() {
     let mut preview = AudioPreview::new();
 
     screen.click(&mut preview, &path, &player, "Play");
-    wait_playing(&player, &path);
+    screen.wait_playing(&mut preview, &path, &player);
     screen.until(&mut preview, &path, &player, DEADLINE, |_, d| {
         d.has("Pause") && !d.has("Play")
     });
@@ -269,7 +282,7 @@ fn a_second_file_shows_play_while_the_first_plays() {
     let mut preview = AudioPreview::new();
 
     screen.click(&mut preview, &a, &player, "Play");
-    wait_playing(&player, &a);
+    screen.wait_playing(&mut preview, &a, &player);
 
     screen.until(&mut preview, &b, &player, DEADLINE, |p, _| p.idle());
     let drawn = screen.frame(&mut preview, &b, &player);
@@ -289,7 +302,7 @@ fn the_seek_bar_is_off_for_a_file_not_playing() {
     let mut preview = AudioPreview::new();
 
     screen.click(&mut preview, &a, &player, "Play");
-    wait_playing(&player, &a);
+    screen.wait_playing(&mut preview, &a, &player);
     // On for the file that plays, its length known.
     screen.until(&mut preview, &a, &player, DEADLINE, |p, _| {
         p.seek_enabled() == Some(true)
@@ -475,7 +488,7 @@ fn an_arrow_key_on_the_focused_seek_bar_seeks() {
 
     screen.until(&mut preview, &path, &player, DEADLINE, |p, _| p.idle());
     screen.click(&mut preview, &path, &player, "Play");
-    wait_playing(&player, &path);
+    screen.wait_playing(&mut preview, &path, &player);
     screen.until(&mut preview, &path, &player, DEADLINE, |p, _| {
         p.seek_enabled() == Some(true)
     });
@@ -492,9 +505,24 @@ fn an_arrow_key_on_the_focused_seek_bar_seeks() {
         repeat: false,
         modifiers: egui::Modifiers::default(),
     };
+    // One press, on a frame with the bar focused. Then frames with no event of their own
+    // until the position has moved: the bar's step applies only in the frame that carries
+    // the key, so a frame without it would never seek, and a frame that watched the
+    // player's state without drawing anything would never publish.
     screen.frame_with(&mut preview, State::Ready(&path), &player, vec![right]);
     let start = Instant::now();
-    while player.state().position_ms == 0 {
+    let mut position = 0;
+    while position == 0 {
+        // A frame of its own, with no key: the bar's step belongs to the frame that carries
+        // the key, and what the frame publishes is the player's state.
+        position = player.state().position_ms;
+        assert!(
+            start.elapsed() < PLAYS_WITHIN,
+            "no seek: {:?}",
+            player.state()
+        );
+        screen.frame(&mut preview, &path, &player);
+        position = player.state().position_ms;
         assert!(
             start.elapsed() < PLAYS_WITHIN,
             "no seek: {:?}",
@@ -503,8 +531,32 @@ fn an_arrow_key_on_the_focused_seek_bar_seeks() {
         std::thread::sleep(Duration::from_millis(5));
     }
     // One press moves about five seconds, not a point of the bar.
-    let ms = player.state().position_ms;
-    assert!((4_000..=6_000).contains(&ms), "one press moved {ms} ms");
+    assert!((4_000..=6_000).contains(&position), "one press moved {position} ms");
+}
+
+#[test]
+fn zz_load_and_time() {
+    use std::sync::Barrier;
+    let n = 12;
+    let b = std::sync::Arc::new(Barrier::new(n + 1));
+    let handles: Vec<_> = (0..n).map(|i| {
+        let b = b.clone();
+        std::thread::spawn(move || {
+            let dir = tempfile::tempdir().unwrap();
+            let secs = if i % 2 == 0 { 30.0 } else { 3.0 };
+            let path = wav(dir.path(), &format!("t{i}.wav"), secs, 8_000, 1);
+            let player = player(FakeOutputs::new());
+            let screen = Screen::new();
+            let mut preview = AudioPreview::new();
+            b.wait();
+            screen.click(&mut preview, &path, &player, "Play");
+            screen.wait_playing(&mut preview, &path, &player);
+            (screen, player, preview)
+        })
+    }).collect();
+    let mut worst = 0u128;
+    for h in handles { let (s,p,_) = h.join().unwrap(); worst = worst.max(p.state().position_ms.max(worst as u64) as u128); }
+    println!("LOAD_WORST_MS={worst}");
 }
 
 #[test]
@@ -515,7 +567,7 @@ fn bytes_play_like_a_file() {
     let mut preview = AudioPreview::new();
 
     screen.click(&mut preview, &content, &player, "Play");
-    wait_playing(&player, &content);
+    screen.wait_playing(&mut preview, &content, &player);
     assert_eq!(player.state().queue, std::slice::from_ref(&content));
     screen.until(&mut preview, &content, &player, DEADLINE, |_, d| {
         d.has("Pause")
@@ -554,7 +606,7 @@ fn same_name_other_key_is_another_track() {
     let mut preview = AudioPreview::new();
 
     screen.click(&mut preview, &one, &player, "Play");
-    wait_playing(&player, &one);
+    screen.wait_playing(&mut preview, &one, &player);
     screen.until(&mut preview, &two, &player, DEADLINE, |p, _| p.idle());
     let drawn = screen.frame(&mut preview, &two, &player);
     assert!(drawn.has("Play"), "{drawn:?}");
