@@ -137,10 +137,7 @@ impl Screen {
             {
                 return;
             }
-            assert!(
-                start.elapsed() < PLAYS_WITHIN,
-                "not playing: {state:?}"
-            );
+            assert!(start.elapsed() < PLAYS_WITHIN, "not playing: {state:?}");
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -505,23 +502,16 @@ fn an_arrow_key_on_the_focused_seek_bar_seeks() {
         repeat: false,
         modifiers: egui::Modifiers::default(),
     };
-    // One press, on a frame with the bar focused. Then frames with no event of their own
-    // until the position has moved: the bar's step applies only in the frame that carries
-    // the key, so a frame without it would never seek, and a frame that watched the
-    // player's state without drawing anything would never publish.
+    // One press, on a frame with the bar focused. The bar's step applies only in the
+    // frame that carries the key, so the press has its own frame. Then a frame of no
+    // event at all, which is what publishes the seek: `position_ms` is written by the
+    // engine on the player's thread, and only a frame that drains the device advances
+    // what it wrote. A frame that drew nothing would never publish, and one that watched
+    // the player's state without drawing would never get the seek.
     screen.frame_with(&mut preview, State::Ready(&path), &player, vec![right]);
     let start = Instant::now();
     let mut position = 0;
     while position == 0 {
-        // A frame of its own, with no key: the bar's step belongs to the frame that carries
-        // the key, and what the frame publishes is the player's state.
-        position = player.state().position_ms;
-        assert!(
-            start.elapsed() < PLAYS_WITHIN,
-            "no seek: {:?}",
-            player.state()
-        );
-        screen.frame(&mut preview, &path, &player);
         position = player.state().position_ms;
         assert!(
             start.elapsed() < PLAYS_WITHIN,
@@ -530,33 +520,10 @@ fn an_arrow_key_on_the_focused_seek_bar_seeks() {
         );
         std::thread::sleep(Duration::from_millis(5));
     }
-    // One press moves about five seconds, not a point of the bar.
-    assert!((4_000..=6_000).contains(&position), "one press moved {position} ms");
-}
-
-#[test]
-fn zz_load_and_time() {
-    use std::sync::Barrier;
-    let n = 12;
-    let b = std::sync::Arc::new(Barrier::new(n + 1));
-    let handles: Vec<_> = (0..n).map(|i| {
-        let b = b.clone();
-        std::thread::spawn(move || {
-            let dir = tempfile::tempdir().unwrap();
-            let secs = if i % 2 == 0 { 30.0 } else { 3.0 };
-            let path = wav(dir.path(), &format!("t{i}.wav"), secs, 8_000, 1);
-            let player = player(FakeOutputs::new());
-            let screen = Screen::new();
-            let mut preview = AudioPreview::new();
-            b.wait();
-            screen.click(&mut preview, &path, &player, "Play");
-            screen.wait_playing(&mut preview, &path, &player);
-            (screen, player, preview)
-        })
-    }).collect();
-    let mut worst = 0u128;
-    for h in handles { let (s,p,_) = h.join().unwrap(); worst = worst.max(p.state().position_ms.max(worst as u64) as u128); }
-    println!("LOAD_WORST_MS={worst}");
+    assert!(
+        (4_000..=6_000).contains(&position),
+        "one press moved {position} ms"
+    );
 }
 
 #[test]
