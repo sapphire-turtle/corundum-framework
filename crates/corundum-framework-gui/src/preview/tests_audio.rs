@@ -11,9 +11,17 @@ use super::{AudioPreview, Content, ContentOpener, State};
 /// How long a test waits for the probe before it fails.
 const DEADLINE: Duration = Duration::from_secs(10);
 
-/// How long a test waits for a press of Play to show in the player: as long as for the
-/// probe, since a busy CI runner can take seconds to start the decoder.
-const PLAYS_WITHIN: Duration = DEADLINE;
+/// How long a test waits for a press of Play to show in the player.
+///
+/// Longer than the probe's, because the two waits are not the same length of work. The probe
+/// only waits for a worker thread to open the file and read its tags; `wait_playing` waits for
+/// a press of Play to be handled, for the device to open, for the decoder thread to start, and
+/// for it to decode a first block and hand it over. On a busy CI runner that start takes
+/// seconds, and on a Windows runner under load it took over ten — an `an_arrow_key_on_the_focused_
+/// seek_bar_seeks` run failed at `Status::Buffering` with the length already known, which is
+/// what a decode that has not begun yet looks like. Nothing about the player is wrong; the
+/// deadline was simply sized for the probe.
+const PLAYS_WITHIN: Duration = Duration::from_secs(30);
 
 /// What a frame drew.
 #[derive(Default, Debug)]
