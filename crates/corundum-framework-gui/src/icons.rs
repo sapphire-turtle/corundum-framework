@@ -372,7 +372,7 @@ mod tests {
 
     type Icon = fn() -> egui::ImageSource<'static>;
 
-    const ALL: [(&str, Icon); 56] = [
+    const ALL: [(&str, Icon); 57] = [
         ("settings", settings),
         ("arrow_left", arrow_left),
         ("x", x),
@@ -381,6 +381,7 @@ mod tests {
         ("pencil_line", pencil_line),
         ("refresh_cw", refresh_cw),
         ("info", info),
+        ("alert_triangle", alert_triangle),
         ("ellipsis", ellipsis),
         ("grip_vertical", grip_vertical),
         ("chevron_right", chevron_right),
