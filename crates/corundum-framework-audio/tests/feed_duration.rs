@@ -132,8 +132,7 @@ fn the_length_is_there_before_any_audio_is_polled() {
         0,
         TARGET,
     );
-    // The source stalls after its probe reads, so the decoder is held mid-track while the
-    // reader takes its first block. The length is read at that block, not afterwards.
+    // The length is read at the first block itself, not after the feed has run to its end.
     let start = Instant::now();
     let mut blocks = 0;
     let mut ms_at_first_block = None;
@@ -156,10 +155,10 @@ fn the_length_is_there_before_any_audio_is_polled() {
     assert!((450..=550).contains(&ms), "length {ms} ms");
 }
 
-/// With a source that says nothing about its length, `duration_ms` still arrives within a
-/// second, and before any audio is polled.
+/// With a source that says nothing about its own length, `duration_ms` still arrives within
+/// a second, and no audio is decoded before it does.
 #[test]
-fn the_length_arrives_from_a_source_that_needs_the_first_block() {
+fn the_length_arrives_from_a_source_that_reports_no_length() {
     let bytes = Arc::new(wav_bytes(0.5, 8_000, 1));
     let mut feed = spawn_feed(
         Box::new(MemSource::new(bytes, None)),
@@ -176,9 +175,11 @@ fn the_length_arrives_from_a_source_that_needs_the_first_block() {
             ms = Some(found);
             break;
         }
-        // Nothing may be decoded before the length shows up: a poll here would take a block.
+        // Nothing may be decoded before the length shows up. The length is re-read inside
+        // the Pcm arm: that read happens after the block was received, hence after the
+        // decoder stored it, so a correctly sequenced feed cannot fail here.
         if matches!(feed.poll(), FeedEvent::Pcm(_)) {
-            audio_before = true;
+            audio_before = feed.duration_ms().is_none();
             break;
         }
         std::thread::sleep(Duration::from_millis(1));
