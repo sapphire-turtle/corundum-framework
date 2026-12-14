@@ -116,6 +116,11 @@ pub fn info() -> egui::ImageSource<'static> {
     icon!("info")
 }
 
+/// A warning: something went wrong and is worth the user's attention.
+pub fn alert_triangle() -> egui::ImageSource<'static> {
+    icon!("alert-triangle")
+}
+
 /// The detail pane at the right, shown or hidden.
 pub fn panel_right() -> egui::ImageSource<'static> {
     icon!("panel-right")
