@@ -255,10 +255,10 @@ impl Updater {
             _ => None,
         };
         *lock(&updater.shared.state) = State {
+            answered: state.clone(),
             state,
             downloaded,
             checks: 0,
-            answered: state.clone(),
         };
         updater.shared.fixture.store(true, Ordering::SeqCst);
         updater
