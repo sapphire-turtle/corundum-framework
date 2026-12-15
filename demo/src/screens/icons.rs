@@ -10,7 +10,7 @@ use super::heading;
 type Icon = fn() -> egui::ImageSource<'static>;
 
 /// Every icon corundum-framework-gui bundles, by its Lucide name.
-pub(crate) const ALL: [(&str, Icon); 57] = [
+pub(crate) const ALL: [(&str, Icon); 58] = [
     ("settings", icons::settings),
     ("arrow-left", icons::arrow_left),
     ("x", icons::x),
@@ -68,6 +68,7 @@ pub(crate) const ALL: [(&str, Icon); 57] = [
     ("square-code", icons::square_code),
     ("calendar-check", icons::calendar_check),
     ("clock", icons::clock),
+    ("alert-triangle", icons::alert_triangle),
 ];
 
 /// How the grid draws the icons.
