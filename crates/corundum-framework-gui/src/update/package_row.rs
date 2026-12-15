@@ -62,9 +62,9 @@ pub(crate) fn package_row(status: &PackageStatus) -> RowView {
                 vec![("version", version.to_string())],
             )
         },
-        PackageState::Failed(error) => RowView {
+        PackageState::Failed { reason } => RowView {
             button: Some(RowButton::Retry),
-            ..text("corundum-update-failed", vec![("error", error.clone())])
+            ..text("corundum-update-failed", vec![("error", reason.clone())])
         },
     }
 }
@@ -141,7 +141,10 @@ mod tests {
     #[test]
     fn a_failure_shows_the_error_and_a_retry() {
         assert_eq!(
-            package_row(&status(Some("1.0.0"), PackageState::Failed("x".into()))),
+            package_row(&status(
+                Some("1.0.0"),
+                PackageState::Failed { reason: "x".into() }
+            )),
             view(
                 "corundum-update-failed",
                 &[("error", "x")],

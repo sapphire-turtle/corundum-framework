@@ -54,7 +54,7 @@ impl ReadyBadge {
         let mut error = self.error.lock().unwrap_or_else(|e| e.into_inner());
         // Checking again, or a newer state, ends the failure the icon was showing.
         if ready.is_none()
-            && !matches!(state, PackageState::Failed(_))
+            && !matches!(state, PackageState::Failed { .. })
             && !*self.applying.lock().unwrap_or_else(|e| e.into_inner())
         {
             *error = None;
@@ -174,7 +174,10 @@ mod tests {
     /// A badge whose click failed: the updater is `Failed`, as after a refused
     /// `before_apply`, and has nothing downloaded, so the apply returns an error.
     fn clicked_failing() -> ReadyBadge {
-        clicked(Updater::for_tests(PackageState::Failed("stop".into()))).0
+        clicked(Updater::for_tests(PackageState::Failed {
+            reason: "stop".into(),
+        }))
+        .0
     }
 
     /// Whether the next frame of `ctx` asks for the window to close.
@@ -199,7 +202,9 @@ mod tests {
 
     #[test]
     fn a_failed_restart_keeps_the_window() {
-        let (_badge, ctx) = clicked(Updater::for_tests(PackageState::Failed("stop".into())));
+        let (_badge, ctx) = clicked(Updater::for_tests(PackageState::Failed {
+            reason: "stop".into(),
+        }));
         assert!(!closes(&ctx));
     }
 

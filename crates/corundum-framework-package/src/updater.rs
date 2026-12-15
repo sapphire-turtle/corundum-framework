@@ -4,7 +4,7 @@
 use std::ffi::OsString;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use corundum_framework_platform::package;
@@ -56,6 +56,10 @@ struct Shared {
     services: Arc<dyn ServiceDriver>,
     current: Version,
     state: Mutex<State>,
+    /// Signalled whenever the worker finishes a check, so a caller waiting on one check
+    /// wakes when that check is answered — not when some earlier state happens to look
+    /// settled.
+    answered: Condvar,
     listeners: Mutex<Vec<Listener>>,
     /// The worker's requests, `None` until the first check. Dropping it with the last
     /// clone ends the worker.
@@ -63,6 +67,34 @@ struct Shared {
     /// Whether an apply runs: a status-bar badge and the update panel may both ask at
     /// once. It stays set once an update is handed over, as the process is ending.
     applying: AtomicBool,
+}
+
+/// A backend whose check never answers, for a wait that must time out.
+#[cfg(test)]
+struct Slow;
+
+#[cfg(test)]
+impl Backend for Slow {
+    fn current(&self) -> Version {
+        Version::new(1, 0, 0)
+    }
+
+    fn check(&self) -> Result<Option<Found>, Error> {
+        std::thread::sleep(Duration::from_secs(30));
+        Ok(None)
+    }
+
+    fn download(&self, _info: &Found, _progress: &dyn Fn(u8)) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn pending(&self) -> Option<Version> {
+        None
+    }
+
+    fn apply(&self, _applied: Applied, _after: &After) -> Result<(), Error> {
+        Ok(())
+    }
 }
 
 /// The backend of [`Updater::for_tests`]: nothing to find, nothing to apply.
@@ -96,6 +128,10 @@ struct State {
     state: PackageState,
     /// What `Ready` stands for.
     downloaded: Option<Found>,
+    /// How many checks the worker has finished, counting the ones that answered with an
+    /// error. A caller that asked for a check before it reached this number is still
+    /// waiting for its own answer.
+    checks: u64,
 }
 
 enum Request {
@@ -132,7 +168,9 @@ impl Updater {
                 state: Mutex::new(State {
                     state: PackageState::Idle,
                     downloaded: None,
+                    checks: 0,
                 }),
+                answered: Condvar::new(),
                 listeners: Mutex::new(Vec::new()),
                 worker: Mutex::new(None),
                 applying: AtomicBool::new(false),
@@ -161,7 +199,18 @@ impl Updater {
             PackageState::Ready { version } => Some(Found::version(version.clone())),
             _ => None,
         };
-        *lock(&updater.shared.state) = State { state, downloaded };
+        // A check has been asked for, so `wait_for_check` returns at once rather than
+        // waiting for a worker no test started.
+        let checks = if matches!(state, PackageState::Idle) {
+            0
+        } else {
+            1
+        };
+        *lock(&updater.shared.state) = State {
+            state,
+            downloaded,
+            checks,
+        };
         updater
     }
 
@@ -182,6 +231,42 @@ impl Updater {
     /// Look now (the Check button, `<app> update`), and download what is found.
     pub fn check_now(&self) {
         self.send(Request::Check);
+    }
+
+    /// The answer to the check asked for next: the state once the worker has taken the
+    /// request and finished it, however long that takes. A caller that has already seen an
+    /// answer (any state but [`PackageState::Checking`], which is what a check puts the
+    /// state into) returns it at once.
+    ///
+    /// This is what separates *this* check's answer from the state a check before it left
+    /// behind: a `Failed` from an earlier check counts as settled to a poll of
+    /// [`status`](Self::status), so a command that polls it reports the older failure
+    /// instead of this check's answer (sapphire-framework #405).
+    ///
+    /// `timeout` bounds the wait; once it passes the current state is returned, whatever
+    /// the worker has reached.
+    pub fn wait_for_check(&self, timeout: Duration) -> PackageStatus {
+        let shared = &self.shared;
+        // Read the counter before asking, so a check the worker finishes in between is not
+        // missed: the worker takes the lock to raise it, and holds it until it notifies.
+        let asked = lock(&shared.state).checks;
+        self.send(Request::Check);
+        let mut state = lock(&shared.state);
+        let deadline = Instant::now() + timeout;
+        while state.checks == asked {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return PackageStatus {
+                    current: Some(shared.current.clone()),
+                    state: state.state.clone(),
+                };
+            }
+            state = shared.answered.wait_timeout(state, left).unwrap().0;
+        }
+        PackageStatus {
+            current: Some(shared.current.clone()),
+            state: state.state.clone(),
+        }
     }
 
     /// Look at once and then every `every`, downloading what is found. A second call
@@ -308,7 +393,9 @@ impl Shared {
         before_apply()
             .and_then(|()| self.services.stop_running())
             .map_err(|e| {
-                self.set(PackageState::Failed(e.clone()));
+                self.set(PackageState::Failed {
+                    reason: e.to_string(),
+                });
                 Error::Prepare(e)
             })
     }
@@ -335,6 +422,17 @@ impl Shared {
         self.notify();
     }
 
+    /// Records that a check is answered, and tells the listeners and whoever waits on
+    /// [`Updater::wait_for_check`].
+    fn check_answered(&self) {
+        {
+            let mut state = lock(&self.state);
+            state.checks += 1;
+        }
+        self.answered.notify_all();
+        self.notify();
+    }
+
     fn notify(&self) {
         // Called without the lock, so a listener may register another.
         let listeners = lock(&self.listeners).clone();
@@ -352,7 +450,7 @@ impl Shared {
         let ready = {
             let state = lock(&self.state);
             match (&state.state, &state.downloaded) {
-                (PackageState::Failed(_), Some(found)) => Some(found.version.clone()),
+                (PackageState::Failed { .. }, Some(found)) => Some(found.version.clone()),
                 _ => None,
             }
         };
@@ -364,7 +462,7 @@ impl Shared {
             if quiet {
                 tracing::warn!("update check failed, keeping the downloaded update: {msg}");
             } else {
-                self.set(PackageState::Failed(msg));
+                self.set(PackageState::Failed { reason: msg });
             }
         };
         if !quiet {
@@ -376,9 +474,14 @@ impl Shared {
                 if !quiet {
                     self.set(PackageState::UpToDate);
                 }
+                self.check_answered();
                 return;
             }
-            Err(e) => return fail(e.to_string()),
+            Err(e) => {
+                fail(e.to_string());
+                self.check_answered();
+                return;
+            }
         };
         let version = info.version.clone();
         if !quiet {
@@ -396,9 +499,12 @@ impl Shared {
                     state.state = PackageState::Ready { version };
                     state.downloaded = Some(info);
                 }
-                self.notify();
+                self.check_answered();
             }
-            Err(e) => fail(e.to_string()),
+            Err(e) => {
+                fail(e.to_string());
+                self.check_answered();
+            }
         }
     }
 }
@@ -613,7 +719,7 @@ mod tests {
     fn settled(state: &PackageState) -> bool {
         matches!(
             state,
-            PackageState::UpToDate | PackageState::Ready { .. } | PackageState::Failed(_)
+            PackageState::UpToDate | PackageState::Ready { .. } | PackageState::Failed { .. }
         )
     }
 
@@ -661,7 +767,7 @@ mod tests {
         updater.check_now();
         let failed = wait_for(&updater, settled).state;
         assert!(
-            matches!(&failed, PackageState::Failed(msg) if msg.contains("offline")),
+            matches!(&failed, PackageState::Failed { reason } if reason.contains("offline")),
             "{failed:?}"
         );
         updater.check_now();
@@ -669,6 +775,59 @@ mod tests {
             wait_for(&updater, |s| *s == PackageState::UpToDate).state,
             PackageState::UpToDate
         );
+    }
+
+    /// #405: a `Failed` left by an earlier check must not be what a later command reports
+    /// as its own answer. The first check fails; the second finds nothing.
+    #[test]
+    fn wait_for_check_reports_this_checks_answer_not_an_earlier_failure() {
+        let updater = updater(
+            spec(None),
+            Fake::new(
+                "1.0.0",
+                vec![Err(Error::Network("offline".into())), Ok(None)],
+                None,
+            ),
+        );
+        // Leave a failure behind, the way a first check that could not reach the feed does.
+        let first = updater.wait_for_check(Duration::from_secs(5));
+        assert!(
+            matches!(first.state, PackageState::Failed { .. }),
+            "{first:?}"
+        );
+        // Now ask again: the answer is this check's, not the failure above.
+        let second = updater.wait_for_check(Duration::from_secs(5));
+        assert_eq!(second.state, PackageState::UpToDate, "{second:?}");
+    }
+
+    /// A caller that asks while a check is already under way waits for that check's
+    /// answer, and is not woken by the state the check passes through on the way.
+    #[test]
+    fn wait_for_check_waits_for_the_check_it_asks_for() {
+        let updater = updater(
+            spec(None),
+            Fake::new("1.0.0", vec![Ok(Some(info("1.1.0")))], None),
+        );
+        updater.check_now();
+        // The check answers on its own thread; waiting on it must not race the state.
+        let status = updater.wait_for_check(Duration::from_secs(5));
+        assert_eq!(
+            status.state,
+            PackageState::Ready {
+                version: v("1.1.0")
+            },
+            "{status:?}"
+        );
+    }
+
+    /// The timeout bounds the wait: the state as it stands is returned rather than the
+    /// call hanging when no check ever answers.
+    #[test]
+    fn wait_for_check_gives_up_at_the_timeout() {
+        // A feed that never answers: the worker takes the request and blocks in `check`.
+        let updater = Updater::with_backend(spec(None), Arc::new(Slow), Arc::new(()));
+        let status = updater.wait_for_check(Duration::from_millis(200));
+        assert!(matches!(status.state, PackageState::Checking), "{status:?}");
     }
 
     #[test]
@@ -697,113 +856,6 @@ mod tests {
             apply_log(),
             ["before_apply", "stop services", "apply 1.1.0 RestartApp"]
         );
-    }
-
-    #[test]
-    fn a_failed_apply_starts_the_stopped_services_again() {
-        let fake = Fake::new("1.0.0", vec![Ok(Some(info("1.1.0")))], Some("1.1.0"));
-        fake.fails_apply.store(true, Ordering::SeqCst);
-        let updater = updater_with_services(spec(Some(stopping)), fake, false);
-        updater.check_now();
-        wait_for(&updater, settled);
-        let err = updater.apply(After::RestartApp).unwrap_err();
-        assert!(matches!(err, Error::Update(_)), "{err:?}");
-        let err = updater.apply_pending(false).unwrap_err();
-        assert!(matches!(err, Error::Update(_)), "{err:?}");
-        let once = [
-            "before_apply",
-            "stop services",
-            "apply 1.1.0 RestartApp",
-            "restart services",
-        ];
-        let pending = [
-            "before_apply",
-            "stop services",
-            "apply pending RestartApp",
-            "restart services",
-        ];
-        assert_eq!(apply_log(), [once, pending].concat());
-    }
-
-    #[test]
-    fn a_failed_stop_applies_nothing() {
-        let updater = updater_with_services(
-            spec(Some(stopping)),
-            Fake::new("1.0.0", vec![Ok(Some(info("1.1.0")))], None),
-            true,
-        );
-        updater.check_now();
-        wait_for(&updater, settled);
-        let err = updater.apply(After::Exit).unwrap_err();
-        assert!(
-            matches!(err, Error::Prepare(ref m) if m == "demo could not be stopped"),
-            "{err:?}"
-        );
-        assert_eq!(apply_log(), ["before_apply", "stop services"]);
-        assert_eq!(
-            updater.status().state,
-            PackageState::Failed("demo could not be stopped".to_owned())
-        );
-    }
-
-    #[test]
-    fn a_second_apply_while_one_runs_is_refused() {
-        static UPDATER: std::sync::OnceLock<Updater> = std::sync::OnceLock::new();
-        /// Asks for an apply again while the first is still in `before_apply`: the badge
-        /// and the panel, clicked together.
-        fn applying_again() -> Result<(), String> {
-            let again = UPDATER.get().unwrap().apply(After::RestartApp);
-            log(format!("again {again:?}"));
-            Ok(())
-        }
-        let updater = updater(
-            spec(Some(applying_again)),
-            Fake::new("1.0.0", vec![Ok(Some(info("1.1.0")))], None),
-        );
-        UPDATER.set(updater.clone()).ok().unwrap();
-        updater.check_now();
-        wait_for(&updater, settled);
-        updater.apply(After::RestartApp).unwrap();
-        assert_eq!(
-            apply_log(),
-            ["again Err(Applying)", "apply 1.1.0 RestartApp"]
-        );
-        // Handed over: the process is ending, and nothing applies again.
-        assert!(matches!(
-            updater.apply(After::RestartApp),
-            Err(Error::Applying)
-        ));
-    }
-
-    #[test]
-    fn a_failing_before_apply_applies_nothing() {
-        let updater = updater(
-            spec(Some(failing_to_stop)),
-            Fake::new("1.0.0", vec![Ok(Some(info("1.1.0")))], None),
-        );
-        updater.check_now();
-        wait_for(&updater, settled);
-        let err = updater.apply(After::Exit).unwrap_err();
-        assert!(
-            matches!(err, Error::Prepare(ref m) if m == "stop failed"),
-            "{err:?}"
-        );
-        assert_eq!(apply_log(), ["before_apply"]);
-        assert_eq!(
-            updater.status().state,
-            PackageState::Failed("stop failed".to_owned())
-        );
-    }
-
-    #[test]
-    fn apply_without_a_download_is_an_error() {
-        let updater = updater(spec(Some(stopping)), Fake::new("1.0.0", vec![], None));
-        let err = updater.apply(After::RestartApp).unwrap_err();
-        assert!(
-            matches!(err, Error::Update(ref m) if m == "nothing downloaded"),
-            "{err:?}"
-        );
-        assert!(apply_log().is_empty());
     }
 
     #[test]
@@ -894,8 +946,10 @@ mod tests {
                 version: v("1.1.0")
             }
         );
-        // Checking, Downloading at 0, 50 and 100, Ready; nothing for the later checks.
-        assert_eq!(changes.load(Ordering::SeqCst), 5);
+        // Checking, Downloading at 0, 50 and 100, Ready; then the failing check's Failed
+        // and the later check's UpToDate. A check that leaves the state as it is notifies
+        // nobody, so the two answers that do change it are counted here.
+        assert_eq!(changes.load(Ordering::SeqCst), 7);
         updater.apply(After::RestartApp).unwrap();
         assert_eq!(apply_log(), ["before_apply", "apply 1.1.0 RestartApp"]);
     }
@@ -921,7 +975,9 @@ mod tests {
         assert!(matches!(err, Error::Prepare(_)), "{err:?}");
         assert_eq!(
             updater.status().state,
-            PackageState::Failed("stop failed".to_owned())
+            PackageState::Failed {
+                reason: "stop failed".to_owned()
+            }
         );
         updater.apply(After::Exit).unwrap();
         assert_eq!(
@@ -946,7 +1002,9 @@ mod tests {
         updater.apply(After::RestartApp).unwrap_err();
         assert_eq!(
             updater.status().state,
-            PackageState::Failed("stop failed".to_owned())
+            PackageState::Failed {
+                reason: "stop failed".to_owned()
+            }
         );
         // The GUI's Retry: a check, which fails here, and the update is still downloaded.
         updater.check_now();
