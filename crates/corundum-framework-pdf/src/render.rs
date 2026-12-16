@@ -10,6 +10,7 @@ use hayro::hayro_syntax::{DecryptionError, LoadPdfError, Pdf};
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{PixmapSettings, RenderCache, RenderSettings, render};
 
+use crate::limits::check_page;
 use crate::{Error, MAX_INPUT, MAX_PAGES, MAX_SIDE};
 
 const PANICKED: &str = "the PDF renderer panicked";
@@ -169,6 +170,7 @@ impl Document {
 
     fn render_page(&self, index: usize, longest: u32) -> Result<Page, Error> {
         let page = &self.pdf.pages()[index];
+        check_page(page)?;
         let (w, h) = page.render_dimensions();
         if !(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0) {
             return Err(Error::Broken("the page has no size".into()));
