@@ -10,6 +10,22 @@
 //! So the page is walked before it is drawn, and the images it declares are measured against
 //! [`MAX_DECODE_PIXELS`]. The check is on the declared sizes, not on the decode: nothing is
 //! expanded here, so the walk costs a pass over the page's resource dictionaries.
+//!
+//! # What the walk does not see
+//!
+//! It reads resource dictionaries, and nothing else. Three kinds of image are therefore not
+//! covered, and each can still exhaust memory:
+//!
+//! - **Inline images** (`BI ... EI` in a content stream). They carry no dictionary in the
+//!   page's resources, so the walk never meets them.
+//! - **Annotation appearances.** hayro draws annotations, and a widget's `/AP` form can hold
+//!   images of its own; `/Annots` is not walked.
+//! - **A stream whose declared size is small but whose expansion is not.** The bound is on
+//!   `/Width x /Height`, so a 100 x 100 image whose Flate stream grows to a gigabyte passes
+//!   the check and still expands whole. hayro 0.9 offers no way to cap the expansion.
+//!
+//! A file built to exhaust memory through any of those still aborts the process. Render files
+//! you do not trust in a process of their own.
 
 use hayro::hayro_syntax::object::dict::keys::{HEIGHT, PARENT, RESOURCES, SUBTYPE, WIDTH, XOBJECT};
 use hayro::hayro_syntax::object::{Dict, Name, ObjRef, Stream};
@@ -20,9 +36,11 @@ use crate::Error;
 /// The most pixels one image in a rendered page may declare: 16 Mi pixels, about 64 MB of
 /// RGBA8. An image over it is [`Error::TooLarge`].
 ///
-/// The figure is `MAX_SIDE` squared, so an image no larger than the longest side a render can
-/// ever ask for is always allowed, and the bound is the same number of pixels
-/// [`corundum_framework_image::Limits`] uses by default.
+/// The figure is four times [`MAX_SIDE`](crate::MAX_SIDE) squared, so an image no larger than
+/// the longest side a render can ever ask for is always allowed, with room for the images a
+/// page draws at their own size. It is well under the 200 M pixels
+/// [`corundum_framework_image::Limits`] allows by default, which is the crate this one sits
+/// beside.
 pub const MAX_DECODE_PIXELS: u64 = 16 * 1024 * 1024;
 
 /// How many dictionaries one page walk may enter, so a cycle of `/Parent` or `/Resources`
@@ -33,7 +51,8 @@ const MAX_WALKED_DICTS: usize = 4096;
 ///
 /// Images are found in the page's own `/Resources /XObject` and in those of every dictionary
 /// it inherits `/Resources` from, through `/Parent`. A Form XObject's own resources are
-/// walked too, so an image inside a form is checked as well.
+/// walked too, so an image inside a form is checked as well. What is not walked is listed on
+/// the [module](self) docs.
 pub(crate) fn check_page(page: &Page<'_>) -> Result<(), Error> {
     let mut state = Walk {
         seen: Vec::new(),
