@@ -13,13 +13,22 @@
 //!
 //! # What the walk does not see
 //!
-//! It reads resource dictionaries, and nothing else. Three kinds of image are therefore not
-//! covered, and each can still exhaust memory:
+//! It reads the page's resource dictionaries, the `/Parent` chain above them, and the
+//! dictionaries a Form XObject carries. Everything else is out of reach, and each of these can
+//! still exhaust memory. The list is not exhaustive — it is the paths that were found, not a
+//! proof that no other exists:
 //!
 //! - **Inline images** (`BI ... EI` in a content stream). They carry no dictionary in the
 //!   page's resources, so the walk never meets them.
 //! - **Annotation appearances.** hayro draws annotations, and a widget's `/AP` form can hold
 //!   images of its own; `/Annots` is not walked.
+//! - **`/SMask` and `/Mask` sub-images.** They hang off an image dictionary the walk does
+//!   read, but `check_stream` looks only at that image's own `/Width` and `/Height` and never
+//!   follows to the mask beside it.
+//! - **Tiling patterns.** `/Resources /Pattern` is not read, and a pattern's own resources are
+//!   not descended.
+//! - **`/ExtGState` soft-mask groups** and **Type 3 font `CharProcs`**, both of which can
+//!   reach images through resources of their own.
 //! - **A stream whose declared size is small but whose expansion is not.** The bound is on
 //!   `/Width x /Height`, so a 100 x 100 image whose Flate stream grows to a gigabyte passes
 //!   the check and still expands whole. hayro 0.9 offers no way to cap the expansion.
@@ -38,9 +47,8 @@ use crate::Error;
 ///
 /// The figure is four times [`MAX_SIDE`](crate::MAX_SIDE) squared, so an image no larger than
 /// the longest side a render can ever ask for is always allowed, with room for the images a
-/// page draws at their own size. It is well under the 200 M pixels
-/// [`corundum_framework_image::Limits`] allows by default, which is the crate this one sits
-/// beside.
+/// page draws at their own size. It is well under the 200 M pixels `corundum-framework-image`
+/// allows by default, which is the crate this one sits beside.
 pub const MAX_DECODE_PIXELS: u64 = 16 * 1024 * 1024;
 
 /// How many dictionaries one page walk may enter, so a cycle of `/Parent` or `/Resources`
