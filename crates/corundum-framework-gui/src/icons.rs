@@ -366,13 +366,28 @@ pub fn clock() -> egui::ImageSource<'static> {
     icon!("clock")
 }
 
+/// A person, or an artist.
+pub fn mic_vocal() -> egui::ImageSource<'static> {
+    icon!("mic-vocal")
+}
+
+/// One person.
+pub fn user() -> egui::ImageSource<'static> {
+    icon!("user")
+}
+
+/// Several people.
+pub fn users() -> egui::ImageSource<'static> {
+    icon!("users")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     type Icon = fn() -> egui::ImageSource<'static>;
 
-    const ALL: [(&str, Icon); 57] = [
+    const ALL: [(&str, Icon); 60] = [
         ("settings", settings),
         ("arrow_left", arrow_left),
         ("x", x),
@@ -430,6 +445,9 @@ mod tests {
         ("chevron_left", chevron_left),
         ("calendar_check", calendar_check),
         ("clock", clock),
+        ("mic_vocal", mic_vocal),
+        ("user", user),
+        ("users", users),
     ];
 
     #[test]
