@@ -72,104 +72,114 @@ struct Shared {
     fixture: AtomicBool,
 }
 
-/// A backend whose check blocks until the test lets it through, so a test can be sure a
-/// check is under way before it asks for another.
+/// A test-owned guard for a backend whose checks block until released. The worker owns
+/// only `GatedBackend`, so dropping this guard can release a blocked worker.
 #[cfg(test)]
 struct Gated {
-    /// One permit per check under way: the worker waits on one, the test takes it and
-    /// sends on it to let that check through.
-    permits: Mutex<Vec<Sender<()>>>,
-    /// Told once a check has been entered and is waiting.
-    entered: Mutex<Option<Sender<()>>>,
-    /// Checks that entered while no one was waiting to hear about it, so a test that
-    /// asks afterwards is not left waiting for an announcement already gone.
-    entered_early: Mutex<usize>,
+    backend: Arc<GatedBackend>,
+}
+
+#[cfg(test)]
+struct GatedBackend {
+    state: Mutex<GatedState>,
+    started: Condvar,
+}
+
+#[cfg(test)]
+struct GatedState {
+    permits: Vec<Sender<()>>,
+    entered: usize,
+    closed: bool,
+    results: std::collections::VecDeque<Result<Option<Found>, Error>>,
 }
 
 #[cfg(test)]
 impl Gated {
-    fn new() -> Arc<Gated> {
-        Arc::new(Gated {
-            permits: Mutex::new(Vec::new()),
-            entered: Mutex::new(None),
-            entered_early: Mutex::new(0),
-        })
+    fn new() -> Gated {
+        Self::with_results(vec![])
     }
 
-    /// Blocks until a check is under way: the worker takes the sender left here and
-    /// sends on it once it is inside `check`. Registering the sender and taking one
-    /// already waiting happen under the same lock, so a check that enters first is not
-    /// missed and the caller does not wait forever.
+    fn with_results(results: Vec<Result<Option<Found>, Error>>) -> Gated {
+        Gated {
+            backend: Arc::new(GatedBackend {
+                state: Mutex::new(GatedState {
+                    permits: Vec::new(),
+                    entered: 0,
+                    closed: false,
+                    results: results.into(),
+                }),
+                started: Condvar::new(),
+            }),
+        }
+    }
+
+    fn backend(&self) -> Arc<GatedBackend> {
+        Arc::clone(&self.backend)
+    }
+
+    /// Consumes one announcement, whether the check entered before or after this call.
     fn wait_until_started(&self) {
-        let (tx, rx) = mpsc::channel::<()>();
-        // One lock for both: a check that entered before this call is not waited for, and
-        // one that enters while this registers is not missed.
-        // Both under one lock: a check that entered before this call is not waited for,
-        // and one that enters while this registers is not missed.
-        let mut entered = self.entered.lock().unwrap();
-        if let Some(waiting) = entered.replace(tx) {
-            let _ = waiting.send(());
-            return;
+        let mut state = lock(&self.backend.state);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while state.entered == 0 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "check did not start");
+            state = self
+                .backend
+                .started
+                .wait_timeout(state, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
-        let mut early = self.entered_early.lock().unwrap();
-        if *early > 0 {
-            *early -= 1;
-            return;
-        }
-        drop(early);
-        drop(entered);
-        rx.recv().unwrap();
+        state.entered -= 1;
     }
 
-    /// Lets the check under way through.
     fn release(&self) {
-        let permit = self
+        let permit = lock(&self.backend.state)
             .permits
-            .lock()
-            .unwrap()
             .pop()
             .expect("no check under way");
         let _ = permit.send(());
     }
 
-    /// Lets every check that is waiting through, so the worker is not left parked when
-    /// the test ends.
+    /// Releases current checks and makes subsequent ones pass through as well.
     fn release_all(&self) {
-        let permits: Vec<_> = std::mem::take(&mut *self.permits.lock().unwrap());
-        for permit in permits {
+        let mut state = lock(&self.backend.state);
+        state.closed = true;
+        for permit in state.permits.drain(..) {
             let _ = permit.send(());
         }
     }
 }
 
 #[cfg(test)]
-impl Backend for Gated {
+impl Drop for Gated {
+    fn drop(&mut self) {
+        self.release_all();
+    }
+}
+
+#[cfg(test)]
+impl Backend for GatedBackend {
     fn current(&self) -> Version {
         Version::new(1, 0, 0)
     }
 
     fn check(&self) -> Result<Option<Found>, Error> {
-        let (tx, rx) = mpsc::channel::<()>();
-        // The permit and the announcement go out together, under one lock, so a test that
-        // releases on hearing about it cannot find an empty list.
-        let mut permits = self.permits.lock().unwrap();
-        permits.push(tx);
-        // The announcement and the "entered before anyone was listening" count are taken
-        // under the same lock the waiter registers under, so neither side misses the
-        // other: a check that enters first is counted, one that enters while a waiter is
-        // registering takes its sender.
-        let mut entered = self.entered.lock().unwrap();
-        match entered.take() {
-            Some(waiter) => {
-                let _ = waiter.send(());
-            }
-            None => *self.entered_early.lock().unwrap() += 1,
+        let (tx, rx) = mpsc::channel();
+        let mut state = lock(&self.state);
+        let result = state.results.pop_front().unwrap_or(Ok(None));
+        let closed = state.closed;
+        if !closed {
+            state.permits.push(tx);
         }
-        drop(entered);
-        drop(permits);
-        // Blocks until the test calls `release`.
-        let _ = rx.recv();
-        Ok(None)
+        state.entered += 1;
+        self.started.notify_all();
+        drop(state);
+        if !closed {
+            let _ = rx.recv();
+        }
+        result
     }
 
     fn download(&self, _info: &Found, _progress: &dyn Fn(u8)) -> Result<(), Error> {
@@ -224,9 +234,6 @@ struct State {
     /// lock: the worker may already have moved on to the next check by the time a
     /// waiter wakes, and its answer is the one it gave, not the state after it.
     answered: PackageState,
-    /// The counter value that snapshot was taken at, so a waiter can tell it apart from
-    /// an answer that landed after the one it is waiting for.
-    answered_checks: u64,
 }
 
 enum Request {
@@ -265,7 +272,6 @@ impl Updater {
                     downloaded: None,
                     checks: 0,
                     answered: PackageState::Idle,
-                    answered_checks: 0,
                 }),
                 answered: Condvar::new(),
                 listeners: Mutex::new(Vec::new()),
@@ -302,7 +308,6 @@ impl Updater {
             state,
             downloaded,
             checks: 0,
-            answered_checks: 0,
         };
         updater.shared.fixture.store(true, Ordering::SeqCst);
         updater
@@ -345,6 +350,10 @@ impl Updater {
     ///
     /// [`Updater::for_tests`]: Self::for_tests
     pub fn wait_for_check(&self, timeout: Duration) -> PackageStatus {
+        self.wait_for_check_inner(timeout, || {})
+    }
+
+    fn wait_for_check_inner(&self, timeout: Duration, before_wait: impl FnOnce()) -> PackageStatus {
         let shared = &self.shared;
         if shared.fixture.load(Ordering::SeqCst) {
             return PackageStatus {
@@ -357,25 +366,37 @@ impl Updater {
         // counter under the state lock, and the lock is taken again to test the condition
         // before waiting, so an answer landing in between cannot be missed.
         let asked = lock(&shared.state).checks;
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now().checked_add(timeout);
+        // Always send: `state` alone cannot distinguish a quiet in-flight check from
+        // an idle updater, and it can finish between the counter read and this send.
+        // Skipping the request without a shared in-flight protocol could lose a check;
+        // consequently joining an in-flight check can queue one extra network check.
         self.send(Request::Check);
+        before_wait();
         // Wait for the check that answers next. It is this call's own check unless one was
         // already under way, in which case that one is answered first and counts.
         let mut state = lock(&shared.state);
         while state.checks == asked {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                break;
-            }
-            state = shared
-                .answered
-                .wait_timeout(state, left)
-                .unwrap_or_else(|e| e.into_inner())
-                .0;
+            state = if let Some(deadline) = deadline {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                shared
+                    .answered
+                    .wait_timeout(state, left)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0
+            } else {
+                shared
+                    .answered
+                    .wait(state)
+                    .unwrap_or_else(|e| e.into_inner())
+            };
         }
         // The answer is the state the check left when it was answered, snapshotted with
         // the counter: the worker may have started the next check by the time this woke.
-        let answer = if state.answered_checks == asked {
+        let answer = if state.checks == asked {
             state.state.clone()
         } else {
             state.answered.clone()
@@ -537,17 +558,28 @@ impl Shared {
         self.notify();
     }
 
-    /// Records that a check is answered, so whoever waits on [`Updater::wait_for_check`]
-    /// wakes. Not a state change, so the listeners are not told: [`Shared::set`] has
-    /// already done that where the state moved.
-    ///
-    /// [`Updater::wait_for_check`]: Updater::wait_for_check
-    fn check_answered(&self) {
-        {
+    /// Records the terminal state and check answer atomically, before any listener can
+    /// change the state (for example, by failing an apply).
+    fn check_answered(&self, new: Option<PackageState>, downloaded: Option<Found>) {
+        let changed = {
             let mut state = lock(&self.state);
+            let mut changed = false;
+            if let Some(new) = new {
+                changed = state.state != new;
+                state.state = new;
+            }
+            if let Some(downloaded) = downloaded {
+                state.downloaded = Some(downloaded);
+                // Preserve the notification for a newly downloaded update even if its
+                // visible version did not change.
+                changed = true;
+            }
             state.checks += 1;
             state.answered = state.state.clone();
-            state.answered_checks = state.checks;
+            changed
+        };
+        if changed {
+            self.notify();
         }
         self.answered.notify_all();
     }
@@ -580,8 +612,9 @@ impl Shared {
         let fail = |msg: String| {
             if quiet {
                 tracing::warn!("update check failed, keeping the downloaded update: {msg}");
+                self.check_answered(None, None);
             } else {
-                self.set(PackageState::Failed { reason: msg });
+                self.check_answered(Some(PackageState::Failed { reason: msg }), None);
             }
         };
         if !quiet {
@@ -590,15 +623,11 @@ impl Shared {
         let info = match backend.check() {
             Ok(Some(info)) => info,
             Ok(None) => {
-                if !quiet {
-                    self.set(PackageState::UpToDate);
-                }
-                self.check_answered();
+                self.check_answered((!quiet).then_some(PackageState::UpToDate), None);
                 return;
             }
             Err(e) => {
                 fail(e.to_string());
-                self.check_answered();
                 return;
             }
         };
@@ -612,19 +641,8 @@ impl Shared {
             }
         };
         match backend.download(&info, &progress) {
-            Ok(()) => {
-                {
-                    let mut state = lock(&self.state);
-                    state.state = PackageState::Ready { version };
-                    state.downloaded = Some(info);
-                }
-                self.notify();
-                self.check_answered();
-            }
-            Err(e) => {
-                fail(e.to_string());
-                self.check_answered();
-            }
+            Ok(()) => self.check_answered(Some(PackageState::Ready { version }), Some(info)),
+            Err(e) => fail(e.to_string()),
         }
     }
 }
@@ -666,8 +684,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
-    #![allow(dead_code)] // the test-only helpers are used by the tests below; the lint
-    // sees them through a cfg'd module boundary.
     use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -838,6 +854,16 @@ mod tests {
         }
     }
 
+    fn wait_for_checks(updater: &Updater, count: u64) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut state = lock(&updater.shared.state);
+        while state.checks < count {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "checks did not reach {count}");
+            state = updater.shared.answered.wait_timeout(state, left).unwrap().0;
+        }
+    }
+
     fn settled(state: &PackageState) -> bool {
         matches!(
             state,
@@ -903,22 +929,34 @@ mod tests {
     /// as its own answer. The first check fails; the second finds nothing.
     #[test]
     fn wait_for_check_reports_this_checks_answer_not_an_earlier_failure() {
-        let updater = updater(
-            spec(None),
-            Fake::new(
-                "1.0.0",
-                vec![Err(Error::Network("offline".into())), Ok(None)],
-                None,
-            ),
-        );
-        // Leave a failure behind, the way a first check that could not reach the feed does.
-        let first = updater.wait_for_check(Duration::from_secs(5));
+        let gated = Gated::with_results(vec![Err(Error::Network("offline".into())), Ok(None)]);
+        let updater = Updater::with_backend(spec(None), gated.backend(), Arc::new(()));
+        updater.check_now();
+        gated.wait_until_started();
+        gated.release();
+        wait_for_checks(&updater, 1);
+        assert!(matches!(
+            updater.status().state,
+            PackageState::Failed { .. }
+        ));
+
+        let (tx, rx) = mpsc::channel();
+        let waiter = {
+            let updater = updater.clone();
+            std::thread::spawn(move || {
+                tx.send(updater.wait_for_check(Duration::from_secs(5)))
+                    .unwrap()
+            })
+        };
+        gated.wait_until_started();
+        assert_eq!(updater.status().state, PackageState::Checking);
         assert!(
-            matches!(first.state, PackageState::Failed { .. }),
-            "{first:?}"
+            rx.recv_timeout(Duration::from_millis(100)).is_err(),
+            "returned a stale failure"
         );
-        // Now ask again: the answer is this check's, not the failure above.
-        let second = updater.wait_for_check(Duration::from_secs(5));
+        gated.release();
+        let second = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        waiter.join().unwrap();
         assert_eq!(second.state, PackageState::UpToDate, "{second:?}");
     }
 
@@ -927,7 +965,7 @@ mod tests {
     #[test]
     fn wait_for_check_joins_a_check_already_under_way() {
         let gated = Gated::new();
-        let backend: Arc<Gated> = Arc::clone(&gated);
+        let backend = gated.backend();
         let updater = Updater::with_backend(spec(None), backend, Arc::new(()));
         // The worker is inside the check and waiting to be let through.
         updater.check_now();
@@ -959,7 +997,7 @@ mod tests {
     #[test]
     fn wait_for_check_gives_up_at_the_timeout() {
         let gated = Gated::new();
-        let backend: Arc<Gated> = Arc::clone(&gated);
+        let backend = gated.backend();
         let updater = Updater::with_backend(spec(None), backend, Arc::new(()));
         updater.check_now();
         // The worker is inside the check, so the state is `Checking` and stays so.
@@ -981,36 +1019,88 @@ mod tests {
     #[test]
     fn wait_for_check_reports_the_answer_not_the_next_checks_state() {
         let gated = Gated::new();
-        let backend: Arc<Gated> = Arc::clone(&gated);
-        let updater = Updater::with_backend(spec(None), backend, Arc::new(()));
-        // A check asked for and answered while no one waits: it leaves `UpToDate` behind
-        // and its own snapshot at the counter it answered at.
+        let updater = Updater::with_backend(spec(None), gated.backend(), Arc::new(()));
         updater.check_now();
         gated.wait_until_started();
-        gated.release();
-        let first = updater.wait_for_check(Duration::from_secs(5));
-        assert_eq!(first.state, PackageState::UpToDate, "{first:?}");
 
-        // Now a check that is still under way when the next call asks. The call joins it
-        // and returns its answer once it is let through, not the `Checking` it passes.
-        updater.check_now();
-        gated.wait_until_started();
-        let (tx, rx) = mpsc::channel();
+        // Pause the waiter after its request is queued but before it reads the answer.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
         let waiter = {
             let updater = updater.clone();
             std::thread::spawn(move || {
-                let _ = tx.send(updater.wait_for_check(Duration::from_secs(5)));
+                updater.wait_for_check_inner(Duration::from_secs(5), || {
+                    entered_tx.send(()).unwrap();
+                    resume_rx.recv().unwrap();
+                })
             })
         };
-        assert!(
-            rx.recv_timeout(Duration::from_millis(100)).is_err(),
-            "the waiter returned while the check was still under way"
-        );
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         gated.release();
-        let status = rx.recv().unwrap();
-        waiter.join().unwrap();
+        gated.wait_until_started();
+        assert_eq!(updater.status().state, PackageState::Checking);
+        resume_tx.send(()).unwrap();
+        let status = waiter.join().unwrap();
         assert_eq!(status.state, PackageState::UpToDate, "{status:?}");
-        gated.release_all();
+        gated.release();
+    }
+
+    #[test]
+    fn check_answer_is_recorded_before_listener_can_fail_apply() {
+        let updater = updater(
+            spec(Some(failing_to_stop)),
+            Fake::new("1.0.0", vec![Ok(Some(info("1.1.0")))], None),
+        );
+        let weak = Arc::downgrade(&updater.shared);
+        let (tx, rx) = mpsc::channel();
+        updater.on_change(move || {
+            let Some(shared) = weak.upgrade() else { return };
+            let updater = Updater { shared };
+            if matches!(updater.status().state, PackageState::Ready { .. }) {
+                assert!(updater.apply(After::RestartApp).is_err());
+                tx.send(()).unwrap();
+            }
+        });
+        let result = updater.wait_for_check(Duration::from_secs(5));
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            result.state,
+            PackageState::Ready {
+                version: v("1.1.0")
+            }
+        );
+        assert!(matches!(
+            updater.status().state,
+            PackageState::Failed { .. }
+        ));
+    }
+
+    #[test]
+    fn extreme_timeout_does_not_panic() {
+        let updater = updater(spec(None), Fake::new("1.0.0", vec![Ok(None)], None));
+        assert_eq!(
+            updater.wait_for_check(Duration::MAX).state,
+            PackageState::UpToDate
+        );
+    }
+
+    #[test]
+    fn gated_counts_consecutive_early_entries() {
+        let gated = Gated::new();
+        for expected in 1..=2 {
+            let backend = gated.backend();
+            let worker = std::thread::spawn(move || backend.check());
+            {
+                let mut state = lock(&gated.backend.state);
+                while state.entered == 0 {
+                    state = gated.backend.started.wait(state).unwrap();
+                }
+                assert_eq!(state.entered, 1, "entry {expected}");
+            }
+            gated.wait_until_started();
+            gated.release();
+            worker.join().unwrap().unwrap();
+        }
     }
 
     /// A fixture's state is what the test put there: no worker is started for it, and
@@ -1250,12 +1340,7 @@ mod tests {
         // them both before counting.
         updater.check_now();
         updater.check_now();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while fake.checked.load(Ordering::SeqCst) < 3 {
-            assert!(Instant::now() < deadline, "the checks never ran");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        std::thread::sleep(Duration::from_millis(50));
+        wait_for_checks(&updater, 3);
         assert_eq!(
             updater.status().state,
             PackageState::Ready {
