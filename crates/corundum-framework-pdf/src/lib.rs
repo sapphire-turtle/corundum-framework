@@ -15,15 +15,19 @@
 //! opened it, so a future hayro that is not `Send` is not a breaking change. Open and render
 //! on a worker thread, and send the finished [`Page`] (plain bytes) back.
 //!
-//! [`MAX_INPUT`] bounds the input and [`MAX_SIDE`] the output, not hayro's memory in between:
-//! it decodes a compressed stream or an image whole, whatever its size. A file built to
-//! exhaust memory aborts the process, which `catch_unwind` cannot stop (nor can any panic
+//! [`MAX_INPUT`] bounds the input, [`MAX_SIDE`] the output and [`MAX_DECODE_PIXELS`] the
+//! pixels one image in a rendered page may declare. Those three do not cover everything:
+//! hayro still expands a compressed stream whole, whatever its expansion turns out to be, so
+//! a Flate stream built to grow to gigabytes is not stopped by the pixel budget. A file built
+//! to exhaust memory aborts the process, which `catch_unwind` cannot stop (nor can any panic
 //! under `panic = "abort"`). Render files you do not trust in a process of their own.
 
 mod error;
+mod limits;
 mod render;
 
 pub use error::Error;
+pub use limits::MAX_DECODE_PIXELS;
 pub use render::{Document, FallbackFont, Page};
 
 /// The most input [`Document::open`] takes: 64 MiB. A larger one is [`Error::TooLarge`].

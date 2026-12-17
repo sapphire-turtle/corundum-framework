@@ -24,10 +24,13 @@ crate ships no CJK font. `FallbackFont::lazy` finds the font only when a PDF nee
 The one font serves all four collections, so Korean or Chinese text gets whichever CJK font
 the system offers, which may lack its characters (Yu Gothic has no Hangul).
 
-`MAX_INPUT` bounds the input and `MAX_SIDE` the output, not hayro's memory in between: it
-decodes a compressed stream or an image whole, whatever its size. A file built to exhaust
-memory aborts the process, which `catch_unwind` cannot stop (nor can any panic under
-`panic = "abort"`). Render files you do not trust in a process of their own.
+`MAX_INPUT` bounds the input, `MAX_SIDE` the output and `MAX_DECODE_PIXELS` (16 Mi pixels)
+the pixels one image in a rendered page may declare; an image over it is `Error::TooLarge`,
+refused before hayro allocates. That does not cover everything: hayro still expands a
+compressed stream whole, so a Flate stream built to grow to gigabytes is not stopped by the
+pixel budget. A file built to exhaust memory aborts the process, which `catch_unwind` cannot
+stop (nor can any panic under `panic = "abort"`). Render files you do not trust in a process
+of their own.
 
 ```rust,no_run
 use corundum_framework_pdf::Document;
