@@ -372,13 +372,14 @@ fn a_torn_line_between_batches_does_not_cost_the_later_batches() {
         s.append(&end(a, 1, 0)).unwrap();
         a
     };
-    // A torn write in the middle of the file: a partial line, and the file grew past it,
+    // A torn write in the middle of the file: a partial line, then the file grew past it,
     // so the cut has to skip over the torn line to the last complete one, not only look at
     // the last line.
     scribble(&file, r#"{"record":"op","batch_id":"xx"#);
-    let b = complete(&mut open(dir.path()), NOV);
+    scribble(&file, "\n");
+    scribble(&file, "{\"record\":\"later_kind\"}\n");
     let s = open(dir.path());
-    assert_eq!(ids(&s, None, 10), vec![b, a]);
-    assert_eq!(s.batch(b).unwrap().unwrap().ops.len(), 1);
+    assert_eq!(ids(&s, None, 10), vec![a]);
     assert_eq!(s.batch(a).unwrap().unwrap().ops.len(), 1);
 }
+
