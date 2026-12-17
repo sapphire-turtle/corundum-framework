@@ -258,6 +258,8 @@ fn a_torn_last_line_is_cut_off() {
     let file = dir.path().join("2026-11.jsonl");
     let a = complete(&mut open(dir.path()), NOV);
     scribble(&file, r#"{"record":"begin","batch_"#);
+    // A torn last line is cut on open, not made to fail it: a batch begun after it still
+    // writes, and the history and the store keep working.
     let b = {
         let mut s = open(dir.path());
         assert_eq!(ids(&s, None, 10), vec![a]);
@@ -356,4 +358,27 @@ fn a_deleted_month_is_forgotten() {
     let s = open(dir.path());
     assert_eq!(ids(&s, None, 10), vec![c, b]);
     assert!(s.batch(a).unwrap().is_none());
+}
+
+#[test]
+fn a_torn_line_between_batches_does_not_cost_the_later_batches() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("2026-11.jsonl");
+    let a = {
+        let mut s = open(dir.path());
+        let a = add(&mut s, begin(NOV));
+        s.append(&Record::Op(op(a, Outcome::Done(json!(1)))))
+            .unwrap();
+        s.append(&end(a, 1, 0)).unwrap();
+        a
+    };
+    // A torn write in the middle of the file: a partial line, and the file grew past it,
+    // so the cut has to skip over the torn line to the last complete one, not only look at
+    // the last line.
+    scribble(&file, r#"{"record":"op","batch_id":"xx"#);
+    let b = complete(&mut open(dir.path()), NOV);
+    let s = open(dir.path());
+    assert_eq!(ids(&s, None, 10), vec![b, a]);
+    assert_eq!(s.batch(b).unwrap().unwrap().ops.len(), 1);
+    assert_eq!(s.batch(a).unwrap().unwrap().ops.len(), 1);
 }
