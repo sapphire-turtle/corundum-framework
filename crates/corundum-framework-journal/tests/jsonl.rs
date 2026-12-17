@@ -382,4 +382,3 @@ fn a_torn_line_between_batches_does_not_cost_the_later_batches() {
     assert_eq!(ids(&s, None, 10), vec![a]);
     assert_eq!(s.batch(a).unwrap().unwrap().ops.len(), 1);
 }
-
