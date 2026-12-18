@@ -462,3 +462,57 @@ fn checks_read_summaries_not_operations() {
     j.history(Some(first), 10).unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
+#[test]
+fn a_wait_timeout_gives_a_batch_that_ends_in_time() {
+    let (j, _ctx) = journal();
+    let id = submit(&j, vec![set("a", 1)]);
+    // A generous timeout: the batch ends before it.
+    let b = j.wait_timeout(id, Duration::from_secs(30)).unwrap();
+    let b = b.expect("a batch that ends in time is given");
+    assert_eq!(b.ops.len(), 1);
+    assert!(b.summary.complete);
+}
+
+#[test]
+fn a_wait_timeout_times_out_and_leaves_the_batch_running() {
+    let (j, ctx) = journal();
+    let gate = ctx.gate();
+    let w = submit(&j, vec![Planned::new::<Wait>(&())]);
+    // A rendezvous: once this returns, the worker is inside the `Wait`, off the queue.
+    gate.send(()).unwrap();
+    // A short timeout against a gate that stays shut: a time-out.
+    assert!(
+        j.wait_timeout(w, Duration::from_millis(100))
+            .unwrap()
+            .is_none()
+    );
+    // The batch kept running: it is not ended and not gone.
+    let mid = j.status(w).unwrap();
+    assert!(!mid.summary.complete);
+    // Still there once the gate opens and the batch ends.
+    drop(gate);
+    let b = j.wait(w).unwrap();
+    assert!(b.summary.complete);
+    assert_eq!(b.summary.done, 1);
+}
+
+#[test]
+fn a_wait_timeout_with_a_zero_timeout_gives_a_running_batch_at_once() {
+    let (j, ctx) = journal();
+    let gate = ctx.gate();
+    let w = submit(&j, vec![Planned::new::<Wait>(&())]);
+    gate.send(()).unwrap();
+    // No waiting at all: a running batch is reported as a time-out at once.
+    assert!(j.wait_timeout(w, Duration::ZERO).unwrap().is_none());
+    drop(gate);
+    assert!(j.wait(w).unwrap().summary.complete);
+}
+
+#[test]
+fn a_wait_timeout_still_reports_an_unknown_batch() {
+    let (j, _ctx) = journal();
+    let err = j
+        .wait_timeout(BatchId::random(), Duration::from_millis(10))
+        .expect_err("no such batch");
+    assert!(matches!(err, JournalError::NotFound(_)), "got: {err:?}");
+}

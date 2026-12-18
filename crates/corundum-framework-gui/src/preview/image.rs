@@ -87,7 +87,7 @@ impl Kept {
     fn serves(&self, longest: u32) -> bool {
         match &self.outcome {
             Outcome::Picture(texture) => {
-                let [w, h] = texture.size();
+                let [w, h] = texture.resolution();
                 self.longest >= longest || (w.max(h) as u32) < self.longest
             }
             _ => true,
@@ -297,7 +297,7 @@ impl ImagePreview {
         let message = match &self.kept[at].outcome {
             Outcome::Picture(texture) => {
                 let ppp = ui.ctx().pixels_per_point();
-                let full = texture.size_vec2() / ppp;
+                let full = texture.resolution_vec2() / ppp;
                 let scale = (area.width() / full.x).min(area.height() / full.y).min(1.0);
                 let shown = egui::Rect::from_center_size(area.center(), full * scale);
                 let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));

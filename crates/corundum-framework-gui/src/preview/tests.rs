@@ -113,7 +113,7 @@ fn collect(shape: &egui::Shape, textures: &egui::epaint::TextureManager, drawn: 
         }
         egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default() => {
             if let Some(meta) = textures.meta(mesh.texture_id) {
-                drawn.textures.push(meta.size);
+                drawn.textures.push(meta.resolution);
                 drawn.rects.push(mesh.calc_bounds());
             }
         }

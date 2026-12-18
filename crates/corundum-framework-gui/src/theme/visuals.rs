@@ -25,7 +25,7 @@ impl Theme {
         v.window_stroke.color = border;
         v.extreme_bg_color = grey(Tone::Sunken);
         v.faint_bg_color = grey(Tone::Raised);
-        v.code_bg_color = grey(Tone::Raised);
+        v.code.bg_color = grey(Tone::Raised);
         v.weak_text_color = Some(grey(Tone::Muted));
         v.hyperlink_color = self.text(Swatch::Accent);
         v.warn_fg_color = self.text(Swatch::WARNING);

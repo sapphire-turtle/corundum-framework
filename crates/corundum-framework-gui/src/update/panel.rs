@@ -354,7 +354,9 @@ impl UpdatesPanel {
                         package.asking = false;
                         match status {
                             Ok(status) => package.status = status,
-                            Err(message) => package.status.state = PackageState::Failed(message),
+                            Err(message) => {
+                                package.status.state = PackageState::Failed { reason: message }
+                            }
                         }
                     }
                     Event::Applied(applied) => {
@@ -458,7 +460,9 @@ fn package_ui(
     let status = match &package.failure {
         Some(failure) => PackageStatus {
             current: package.status.current.clone(),
-            state: PackageState::Failed(failure.clone()),
+            state: PackageState::Failed {
+                reason: failure.clone(),
+            },
         },
         None => package.status.clone(),
     };
@@ -1034,7 +1038,9 @@ mod tests {
     #[cfg(feature = "package")]
     #[test]
     fn a_failed_package_apply_keeps_the_window() {
-        let mut f = package_fixture(PackageState::Failed("stop failed".into()));
+        let mut f = package_fixture(PackageState::Failed {
+            reason: "stop failed".into(),
+        });
         f.frame(vec![]);
         f.sent();
         f.panel.apply(&f.ctx.clone(), 0);

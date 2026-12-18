@@ -116,6 +116,11 @@ pub fn info() -> egui::ImageSource<'static> {
     icon!("info")
 }
 
+/// A warning: something went wrong and is worth the user's attention.
+pub fn alert_triangle() -> egui::ImageSource<'static> {
+    icon!("alert-triangle")
+}
+
 /// The detail pane at the right, shown or hidden.
 pub fn panel_right() -> egui::ImageSource<'static> {
     icon!("panel-right")
@@ -361,13 +366,28 @@ pub fn clock() -> egui::ImageSource<'static> {
     icon!("clock")
 }
 
+/// A person, or an artist.
+pub fn mic_vocal() -> egui::ImageSource<'static> {
+    icon!("mic-vocal")
+}
+
+/// One person.
+pub fn user() -> egui::ImageSource<'static> {
+    icon!("user")
+}
+
+/// Several people.
+pub fn users() -> egui::ImageSource<'static> {
+    icon!("users")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     type Icon = fn() -> egui::ImageSource<'static>;
 
-    const ALL: [(&str, Icon); 56] = [
+    const ALL: [(&str, Icon); 60] = [
         ("settings", settings),
         ("arrow_left", arrow_left),
         ("x", x),
@@ -376,6 +396,7 @@ mod tests {
         ("pencil_line", pencil_line),
         ("refresh_cw", refresh_cw),
         ("info", info),
+        ("alert_triangle", alert_triangle),
         ("ellipsis", ellipsis),
         ("grip_vertical", grip_vertical),
         ("chevron_right", chevron_right),
@@ -424,6 +445,9 @@ mod tests {
         ("chevron_left", chevron_left),
         ("calendar_check", calendar_check),
         ("clock", clock),
+        ("mic_vocal", mic_vocal),
+        ("user", user),
+        ("users", users),
     ];
 
     #[test]

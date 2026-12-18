@@ -25,7 +25,12 @@ fn invalid(e: impl std::fmt::Display) -> io::Error {
 
 /// Rasterizes `svg` into a `size` by `size` pixmap, scaled to fit and centered, on transparency.
 fn render(svg: &[u8], size: u32) -> io::Result<tiny_skia::Pixmap> {
-    let tree = usvg::Tree::from_data(svg, &usvg::Options::default()).map_err(invalid)?;
+    // usvg 0.51 takes the font and image resolvers as a third argument. The defaults are the
+    // ones usvg 0.50 used internally: an empty font database, and the default image resolvers
+    // (data URLs, and paths relative to the working directory). An icon carries no text and no
+    // external image, so none of it applies.
+    let tree = usvg::Tree::from_data(svg, &usvg::Options::default(), &usvg::Resolvers::default())
+        .map_err(invalid)?;
     let mut pixmap = tiny_skia::Pixmap::new(size, size)
         .ok_or_else(|| invalid("an icon must be at least one pixel wide"))?;
     let (w, h) = (tree.size().width(), tree.size().height());

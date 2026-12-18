@@ -16,7 +16,8 @@ pub struct PackageStatus {
 pub enum PackageState {
     /// Nothing asked yet.
     Idle,
-    /// Looking for a newer version.
+    /// A check was asked for and no answer has come: the worker has not taken the request,
+    /// or is running it.
     Checking,
     /// The running version is the newest.
     UpToDate,
@@ -31,7 +32,10 @@ pub enum PackageState {
         version: semver::Version,
     },
     /// The last check or download failed, with the reason.
-    Failed(String),
+    Failed {
+        /// Why it failed.
+        reason: String,
+    },
 }
 
 #[cfg(test)]
@@ -42,11 +46,14 @@ mod tests {
     fn the_state_round_trips_through_json() {
         for state in [
             PackageState::Idle,
+            PackageState::Checking,
             PackageState::Downloading { percent: 40 },
             PackageState::Ready {
                 version: semver::Version::new(1, 2, 3),
             },
-            PackageState::Failed("offline".to_owned()),
+            PackageState::Failed {
+                reason: "offline".to_owned(),
+            },
         ] {
             let status = PackageStatus {
                 current: Some(semver::Version::new(1, 0, 0)),

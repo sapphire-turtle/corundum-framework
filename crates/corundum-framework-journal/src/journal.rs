@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
@@ -499,6 +499,45 @@ impl<C: Send + Sync + 'static> Journal<C> {
                         .ended
                         .wait(state)
                         .unwrap_or_else(PoisonError::into_inner);
+                }
+            }
+        }
+    }
+
+    /// [`Journal::wait`] with a bound: waits at most `timeout` for the batch to end, and
+    /// gives it with its operations; `Ok(None)` on time-out.
+    ///
+    /// A time-out does not stop the batch — it runs to its end as usual, and a later
+    /// `wait` (or `status`) still finds it.
+    ///
+    /// The same errors as [`Journal::wait`], for as long as it waits: [`JournalError::NotFound`],
+    /// [`JournalError::Store`], and, for an undo or a redo, the errors [`Journal::status`]
+    /// gives.
+    pub fn wait_timeout(
+        &self,
+        id: BatchId,
+        timeout: Duration,
+    ) -> Result<Option<BatchRecords>, JournalError> {
+        let shared = self.shared();
+        let mut state = shared.lock();
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(e) = state.failed.get(&id) {
+                return Err(e.clone());
+            }
+            match state.store.batch(id)? {
+                None => return Err(JournalError::NotFound(id)),
+                Some(b) if b.summary.complete => return Ok(Some(b)),
+                Some(_) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Ok(None);
+                    }
+                    state = shared
+                        .ended
+                        .wait_timeout(state, left)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0;
                 }
             }
         }

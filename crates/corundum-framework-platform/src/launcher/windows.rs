@@ -240,7 +240,7 @@ mod com {
     pub(super) fn read(path: &Path) -> Result<(PathBuf, String)> {
         let (target, value) = read_raw(path)?;
         let app_id = BSTR::try_from(&value)
-            .map(|s| s.to_string())
+            .map(|s| s.display().to_string())
             .unwrap_or_default();
         Ok((target, app_id))
     }
@@ -429,7 +429,10 @@ mod tests {
         let (_, value) = super::com::read_raw(&link).unwrap();
         assert_eq!(value.vt(), windows::Win32::System::Variant::VT_LPWSTR);
         assert_eq!(
-            windows::core::BSTR::try_from(&value).unwrap().to_string(),
+            windows::core::BSTR::try_from(&value)
+                .unwrap()
+                .display()
+                .to_string(),
             link_fields(&SPEC, exe).app_id
         );
         drop(value);

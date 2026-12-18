@@ -33,6 +33,9 @@ let verifier = KeyVerifier::new(dir);
 assert!(matches!(verifier.verify(token.expose()), Verdict::Accepted(_)));
 ```
 
+(`require_key` takes the verifier in an `Arc`, so wrap it:
+`require_key(Arc::new(verifier), resolve, router)`.)
+
 With the `axum` feature, the app resolves each key's profile to its own:
 
 ```rust,ignore
