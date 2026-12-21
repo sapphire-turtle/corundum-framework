@@ -16,6 +16,10 @@ use crate::error::Error;
 use crate::services::{self, ServiceDriver};
 use crate::start::{self, PackageSpec};
 
+/// Whether [`Updater::new`] has already logged that this process is not in a package, so
+/// a development build that asks for an updater more than once does not log it again.
+static NOT_PACKAGED_LOGGED: AtomicBool = AtomicBool::new(false);
+
 /// Where a package's updates are published.
 #[derive(Clone, Debug)]
 pub enum Source {
@@ -243,10 +247,17 @@ enum Request {
 
 impl Updater {
     /// `Error::NotPackaged` outside a package.
+    ///
+    /// Outside a package this logs at debug once and returns the error, so a caller that
+    /// just wants an updater when there is one can ignore the error without logging it
+    /// itself at every call.
     pub fn new(spec: &'static PackageSpec, source: Source) -> Result<Updater, Error> {
         // Told from the files first, as `start` does, so a development build never asks
         // the updater to find what is not there.
         if package::current().is_none() {
+            if !NOT_PACKAGED_LOGGED.swap(true, Ordering::Relaxed) {
+                tracing::debug!("not in a package: no updater");
+            }
             return Err(Error::NotPackaged);
         }
         Ok(Updater::with_backend(
