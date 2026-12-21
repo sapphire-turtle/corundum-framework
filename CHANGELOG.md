@@ -8,6 +8,12 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.13.4](https://github.com/sapphire-turtle/corundum-framework/compare/v0.13.3...v0.13.4) - 2026-12-21
+
+### Added
+
+- *(package)* inspect an app's services, and log NotPackaged once ([#93](https://github.com/sapphire-turtle/corundum-framework/pull/93))
+
 ## [0.13.3](https://github.com/sapphire-turtle/corundum-framework/compare/v0.13.2...v0.13.3) - 2026-12-10
 
 ### Fixed
