@@ -26,9 +26,17 @@ impl Services {
         Services { list: services }
     }
 
-    /// Whether there are none.
+    /// How many services the app lists. An app's test can check its own
+    /// [`PackageSpec::services`](crate::PackageSpec::services) without building any spec:
+    /// the count answers "is one registered" without running a function.
     #[cfg(feature = "service")]
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn len(&self) -> usize {
+        self.list.len()
+    }
+
+    /// Whether the app lists no services.
+    #[cfg(feature = "service")]
+    pub fn is_empty(&self) -> bool {
         self.list.is_empty()
     }
 
@@ -429,6 +437,16 @@ mod with_services {
                 manager.calls().removed,
                 [unit_path("demo", &home()), unit_path("idle", &home())]
             );
+        }
+
+        #[test]
+        fn the_public_inspection_answers_how_many_services_are_listed() {
+            // See Services::len's doc: the count answers "is one registered".
+            assert_eq!(Services::NONE.len(), 0);
+            assert!(Services::NONE.is_empty());
+            assert_eq!(Services::new(&[demo]).len(), 1);
+            assert!(!Services::new(&[demo]).is_empty());
+            assert_eq!(Services::new(&[demo, idle]).len(), 2);
         }
     }
 }
