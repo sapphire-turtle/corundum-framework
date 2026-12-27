@@ -18,15 +18,6 @@ use crate::gpu;
 /// app with `create` once the window exists, inside the phone's frame: kept clear of the
 /// system's bars and the keyboard, and fed the keyboard's text, which winit does not
 /// deliver. Of `options`, the title and the fonts apply; a phone's window has no size.
-///
-/// A debug build aborts on the first frame unless android-activity is built without debug
-/// assertions: android-activity 0.6 makes a slice of the keyboard's text before there is
-/// any, from a null pointer. In the app's workspace `Cargo.toml`:
-///
-/// ```toml
-/// [profile.dev.package.android-activity]
-/// debug-assertions = false
-/// ```
 pub fn run_android(
     android_app: AndroidApp,
     options: WindowOptions,
@@ -141,11 +132,11 @@ impl eframe::App for PhoneWindow {
             });
         }
         // Only a focused field reads the keyboard's text, and not on the frame it took focus.
-        // Until something sets it, GameTextInput's text is a null pointer that
-        // android-activity 0.6 slices anyway (undefined behaviour, release builds included;
-        // #19). The reset above reaches GameTextInput only later,
-        // through GameActivity's main thread, and the field starts empty anyway; a window
-        // with no field in focus never asks at all.
+        // Until something sets it, GameTextInput's text is a null pointer; android-activity
+        // up to 0.6.1 sliced it anyway, which was undefined behaviour and aborted a debug
+        // build's first frame (#19, fixed in 0.6.2). The reset above reaches GameTextInput
+        // only later, through GameActivity's main thread, and the field starts empty anyway;
+        // a window with no field in focus never asks at all.
         if self.focused.is_some() && !refocused {
             let state = self.android.text_input_state();
             let buffer = Buffer {
