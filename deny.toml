@@ -28,12 +28,6 @@ yanked = "warn"
 # from error-severity diagnostics alone, so they do not fail the run. This line
 # silences the noise — it is not what made the scheduled run red.
 #
-# RUSTSEC-2026-0724 is not one of them. It is a vulnerability on a crate that
-# *is* a direct dependency of a workspace member (corundum-framework-platform,
-# behind the off-by-default `media-session` feature), so it errors and is
-# load-bearing like any other entry. It sits in the same list only because the
-# list is one list.
-#
 # Two costs, stated. `allow` also silences `yanked-not-detected`, the same
 # "nothing matched" report for a yanked entry. And `advisory-withdrawn` only
 # fires inside the scope filter, so under the default scope a withdrawal of one
@@ -52,19 +46,6 @@ ignore = [
     { id = "RUSTSEC-2026-0371", reason = "zbus_names is unmaintained as a standalone crate (merged into zbus 6). Same path and reason as RUSTSEC-2026-0370." },
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive is unmaintained as a standalone crate (merged into zbus 6). Same path and reason as RUSTSEC-2026-0370." },
     { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained. corundum's own crates use jiff; chrono remains only through rawler 0.8 (camera RAW previews, corundum-framework-image's off-by-default `raw` feature), which depends on it. Drop when rawler moves off chrono." },
-    # Vulnerability, local attack vector, availability only (CVSS 5.5 MEDIUM):
-    # zbus stops reading from the connection when a message header carries a
-    # field code it does not know, which the D-Bus spec requires to be ignored,
-    # so a single message from any peer that may send to us cuts the program off
-    # the bus — the service keeps its name and answers no more calls. Patched in
-    # zbus 6.9.0. Not taken there yet: accesskit_unix still pins zbus ^5.19, so a
-    # direct-only bump would leave both majors in the tree,
-    # and zbus 6 drops the `async-io` feature the direct pin builds with, so the
-    # fix is a code change in media_session/mpris.rs behind an off-by-default
-    # feature. Exposure is narrow: it needs a bus that passes unknown header
-    # fields through (dbus-broker, or dbus-daemon before 1.13). Drop this entry
-    # when accesskit_unix moves to zbus 6 and mpris.rs is migrated — issue #192.
-    { id = "RUSTSEC-2026-0724", reason = "zbus 5.19.0 stops reading the connection on an unknown message header field, cutting the program off the bus (local, availability only; patched in 6.9.0). Reached transitively via eframe > egui-winit > accesskit_winit > accesskit_unix, which pins zbus ^5.19, and directly by corundum-framework-platform's off-by-default `media-session` feature. zbus 6 drops the `async-io` feature that pin uses, so the fix is a code change in media_session/mpris.rs, not a bump. Drop when accesskit_unix moves to zbus 6 and mpris.rs is migrated (issue #192)." },
 ]
 
 [licenses]
