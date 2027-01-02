@@ -469,6 +469,15 @@ impl<T: QueueItem> Engine<T> {
         self.feed = None;
         self.ended = false;
         self.pending.clear();
+        self.written = 0;
+    }
+
+    /// Lets the device go. A stopped player holds no buffer, so the machine is woken less
+    /// often and the OS mixer stops showing an app that is playing nothing. `start` opens
+    /// the device again.
+    fn release_output(&mut self) {
+        self.output = None;
+        self.played_base = 0;
     }
 
     /// Makes `index` the current track and plays it from its head.
@@ -494,7 +503,10 @@ impl<T: QueueItem> Engine<T> {
         };
         if self.output.is_none() {
             match self.outputs.open() {
-                Ok(output) => self.output = Some(output),
+                Ok(output) => {
+                    self.output = Some(output);
+                    self.played_base = 0;
+                }
                 Err(e) => {
                     self.state.status = Status::Paused;
                     self.state.error = Some(PlayerError::Output(e));
@@ -517,13 +529,10 @@ impl<T: QueueItem> Engine<T> {
         };
     }
 
-    /// Stops at the head of the current track. The queue stays.
+    /// Stops at the head of the current track. The queue stays, and the device goes.
     fn halt(&mut self) {
         self.drop_feed();
-        if let Some(output) = self.output.as_mut() {
-            output.clear();
-            output.set_paused(true);
-        }
+        self.release_output();
         self.base_ms = 0;
         self.state.status = Status::Stopped;
     }
@@ -606,7 +615,8 @@ impl<T: QueueItem> Engine<T> {
         }
     }
 
-    /// Makes `index` current, keeping the play state: a stopped player stays stopped.
+    /// Makes `index` current, keeping the play state: a stopped player stays stopped, and
+    /// stays without a device.
     fn go_to(&mut self, index: usize) {
         match self.state.status {
             Status::Stopped => {
@@ -738,6 +748,14 @@ mod tests {
         fn out(&self) -> OutputHandle {
             self.outputs.current().expect("the device is open")
         }
+        /// How many devices the engine has opened over its life.
+        fn opens(&self) -> usize {
+            self.outputs.open_count()
+        }
+        /// Whether a device is open right now.
+        fn device_open(&self) -> bool {
+            self.outputs.is_open()
+        }
         fn opened(&self) -> Vec<(String, u64)> {
             self.opener.opened()
         }
@@ -813,6 +831,84 @@ mod tests {
         r.engine.handle(Command::Play);
         assert_eq!(r.opened().last(), Some(&o("b", 0)));
         assert_eq!(r.status(), Status::Playing);
+    }
+
+    #[test]
+    fn a_stop_releases_the_device_and_play_reopens_it() {
+        let mut r = Rig::new();
+        r.opener.script("a", vec![Step::Pcm(500)]);
+        r.replace(&["a"], 0);
+        r.pump(1);
+        assert!(r.device_open(), "playing holds the device");
+        let opened = r.opens();
+
+        r.engine.handle(Command::Stop);
+        assert_eq!(r.status(), Status::Stopped);
+        assert!(!r.device_open(), "a stop lets the device go");
+        assert_eq!(r.opens(), opened, "a stop opens nothing");
+        // A stopped player is idle: no pump is asked for, so nothing wakes the machine.
+        assert_eq!(r.engine.pump(), None);
+
+        // Play opens it again, from the head.
+        r.engine.handle(Command::Play);
+        assert!(r.device_open());
+        assert_eq!(r.opens(), opened + 1);
+        assert_eq!(r.opened(), vec![o("a", 0), o("a", 0)]);
+        assert_eq!(r.status(), Status::Playing);
+    }
+
+    #[test]
+    fn running_off_the_end_of_the_queue_releases_the_device() {
+        let mut r = Rig::new();
+        r.opener.script("b", vec![Step::Pcm(10), Step::End]);
+        r.replace(&["a", "b"], 1);
+        r.pump(2);
+        r.out().advance(10);
+        r.pump(1);
+        assert_eq!(r.status(), Status::Stopped);
+        assert!(!r.device_open(), "the last track's end releases the device");
+    }
+
+    #[test]
+    fn a_reopened_device_counts_its_frames_from_zero() {
+        let mut r = Rig::new();
+        r.opener
+            .script("a", vec![Step::Pcm(100), Step::Waiting(Wait::Buffering)]);
+        r.opener
+            .script("a", vec![Step::Pcm(100), Step::Waiting(Wait::Buffering)]);
+        r.replace(&["a"], 0);
+        r.pump(1);
+        r.out().advance(60);
+        // Stop and play again: the new device starts its own count, and the position is the
+        // head of the track rather than a leftover of the old device's frames.
+        r.engine.handle(Command::Stop);
+        r.engine.handle(Command::Play);
+        r.pump(1);
+        assert_eq!(r.engine.state().position_ms, 0);
+        r.out().advance(30);
+        r.pump(1);
+        assert_eq!(
+            r.engine.state().position_ms,
+            30,
+            "the position counts from the reopened device"
+        );
+    }
+
+    #[test]
+    fn moving_the_queue_while_stopped_does_not_open_a_device() {
+        let mut r = Rig::new();
+        r.opener.script("a", vec![Step::Pcm(500)]);
+        r.replace(&["a", "b"], 0);
+        r.pump(1);
+        r.engine.handle(Command::Stop);
+        assert!(!r.device_open());
+        let opens = r.opens();
+        // Next and previous while stopped only move the position.
+        r.engine.handle(Command::Next);
+        r.engine.handle(Command::Previous);
+        assert_eq!(r.opens(), opens, "nothing is opened while stopped");
+        assert!(!r.device_open());
+        assert_eq!(r.status(), Status::Stopped);
     }
 
     #[test]
