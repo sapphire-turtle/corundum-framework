@@ -158,7 +158,7 @@ pub trait Opener<T>: Send {
 const TICK: Duration = Duration::from_millis(10);
 /// Feed events one `pump` takes at most, so a fast feed cannot hold the thread.
 const MAX_POLLS_PER_PUMP: usize = 64;
-/// `RELEASE_AFTER_PAUSE_MS` as a duration.
+/// How long a pause may hold the device, as a duration.
 const PAUSE_RELEASE: Duration = Duration::from_millis(RELEASE_AFTER_PAUSE_MS);
 
 pub struct Engine<T: QueueItem> {
@@ -307,6 +307,9 @@ impl<T: QueueItem> Engine<T> {
     /// The pump of a player that is not playing: nothing to feed, but a pause that has run
     /// long enough should let the device go. Returns when to be called again — once more
     /// before the pause is old enough, then nothing, since a command wakes the loop.
+    ///
+    /// The timer is read only while a device is held: a player with no device has nothing
+    /// left to release, so it is not worth waking the loop for it.
     fn idle_pump(&mut self) -> Option<Duration> {
         let since = self.quiet_since.get_or_insert_with(Instant::now);
         self.output.as_ref()?;
@@ -950,6 +953,7 @@ mod tests {
         // The pause asks for one more pump; before it is old enough, that is all it gets.
         assert!(r.engine.pump().is_some());
         assert!(r.device_open(), "not yet");
+        // Well past the 20 ms above, so the next pump is the one that releases it.
         std::thread::sleep(Duration::from_millis(30));
         assert_eq!(
             r.engine.pump(),
