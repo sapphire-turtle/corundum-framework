@@ -3,7 +3,7 @@
 
 use std::fmt::Debug;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::OutputConfig;
 
@@ -11,6 +11,10 @@ use crate::OutputConfig;
 pub const RESTART_AFTER_MS: u64 = 3_000;
 /// Tracks in a row that cannot be played before playback stops.
 pub const MAX_SKIPS: u32 = 3;
+/// How long a pause may hold the device before the engine lets it go. A paused player that
+/// keeps the device open keeps its callback running and stays in the OS mixer; after this
+/// long it is released, and `play` reopens it from where the pause left off.
+pub const RELEASE_AFTER_PAUSE_MS: u64 = 120_000;
 
 /// What the queue holds: whatever the opener can open.
 pub trait QueueItem: Clone + PartialEq + Debug + Send + 'static {
@@ -154,6 +158,8 @@ pub trait Opener<T>: Send {
 const TICK: Duration = Duration::from_millis(10);
 /// Feed events one `pump` takes at most, so a fast feed cannot hold the thread.
 const MAX_POLLS_PER_PUMP: usize = 64;
+/// `RELEASE_AFTER_PAUSE_MS` as a duration.
+const PAUSE_RELEASE: Duration = Duration::from_millis(RELEASE_AFTER_PAUSE_MS);
 
 pub struct Engine<T: QueueItem> {
     opener: Box<dyn Opener<T>>,
@@ -178,6 +184,11 @@ pub struct Engine<T: QueueItem> {
     known_duration: Option<u64>,
     /// The id the opener was last told to preload.
     preloaded: Option<(usize, T)>,
+    /// When the player went quiet, if it has: `None` while playing, else the instant of the
+    /// last change. `pump` releases the device once `RELEASE_AFTER_PAUSE_MS` has passed.
+    quiet_since: Option<Instant>,
+    /// How long a pause may hold the device. `RELEASE_AFTER_PAUSE_MS`, except in a test.
+    pause_release: Duration,
 }
 
 impl<T: QueueItem> Engine<T> {
@@ -205,11 +216,18 @@ impl<T: QueueItem> Engine<T> {
             reopened: false,
             known_duration: None,
             preloaded: None,
+            quiet_since: None,
+            pause_release: PAUSE_RELEASE,
         }
     }
 
     pub fn state(&self) -> &PlayerState<T> {
         &self.state
+    }
+
+    /// How long a pause may hold the device before it is released. Tests set this short.
+    pub fn set_pause_release(&mut self, d: Duration) {
+        self.pause_release = d;
     }
 
     pub fn handle(&mut self, command: Command<T>) {
@@ -268,8 +286,9 @@ impl<T: QueueItem> Engine<T> {
     /// it wants to be called again: ~10 ms while playing or waiting, `None` when idle.
     pub fn pump(&mut self) -> Option<Duration> {
         if !self.is_active() {
-            return None;
+            return self.idle_pump();
         }
+        let before = self.written;
         if let Some(why) = self.output.as_ref().and_then(|o| o.failed()) {
             self.lose_device(why);
         } else if self.ended {
@@ -279,7 +298,25 @@ impl<T: QueueItem> Engine<T> {
         }
         self.sync_preload();
         self.refresh();
+        if self.written != before {
+            self.quiet_since = None;
+        }
         self.is_active().then_some(TICK)
+    }
+
+    /// The pump of a player that is not playing: nothing to feed, but a pause that has run
+    /// long enough should let the device go. Returns when to be called again — once more
+    /// before the pause is old enough, then nothing, since a command wakes the loop.
+    fn idle_pump(&mut self) -> Option<Duration> {
+        let since = self.quiet_since.get_or_insert_with(Instant::now);
+        self.output.as_ref()?;
+        let left = self.pause_release.saturating_sub(since.elapsed());
+        if left.is_zero() {
+            tracing::debug!("the pause ran past {RELEASE_AFTER_PAUSE_MS} ms: releasing the device");
+            self.release_output();
+            return None;
+        }
+        Some(left)
     }
 
     fn is_active(&self) -> bool {
@@ -410,6 +447,7 @@ impl<T: QueueItem> Engine<T> {
             output.set_paused(true);
         }
         self.base_ms = at;
+        self.quiet_since = Some(Instant::now());
         self.state.status = Status::Paused;
         self.state.error = Some(error);
     }
@@ -474,7 +512,11 @@ impl<T: QueueItem> Engine<T> {
 
     /// Lets the device go. A stopped player holds no buffer, so the machine is woken less
     /// often and the OS mixer stops showing an app that is playing nothing. `start` opens
-    /// the device again.
+    /// the device again and re-bases `played_base` on it.
+    ///
+    /// Zeroing `played_base` here is not load-bearing — `position()` reads it only while a
+    /// device is held — but it keeps the field meaning "frames played by the device I hold"
+    /// rather than a stale count from one that is gone.
     fn release_output(&mut self) {
         self.output = None;
         self.played_base = 0;
@@ -503,10 +545,7 @@ impl<T: QueueItem> Engine<T> {
         };
         if self.output.is_none() {
             match self.outputs.open() {
-                Ok(output) => {
-                    self.output = Some(output);
-                    self.played_base = 0;
-                }
+                Ok(output) => self.output = Some(output),
                 Err(e) => {
                     self.state.status = Status::Paused;
                     self.state.error = Some(PlayerError::Output(e));
@@ -521,6 +560,7 @@ impl<T: QueueItem> Engine<T> {
         output.set_paused(paused);
         self.played_base = output.played();
         self.written = 0;
+        self.quiet_since = None;
         self.feed = Some(self.opener.open(&entry, at_ms, output.config()));
         self.state.status = if paused {
             Status::Paused
@@ -533,6 +573,7 @@ impl<T: QueueItem> Engine<T> {
     fn halt(&mut self) {
         self.drop_feed();
         self.release_output();
+        self.quiet_since = None;
         self.base_ms = 0;
         self.state.status = Status::Stopped;
     }
@@ -547,7 +588,9 @@ impl<T: QueueItem> Engine<T> {
         }
         match self.state.status {
             Status::Playing | Status::Buffering | Status::Preparing => {}
-            Status::Paused if self.feed.is_some() => {
+            // A pause long enough to have released the device has dropped its feed too, so
+            // this arm is only reached while the device is still held.
+            Status::Paused if self.feed.is_some() && self.output.is_some() => {
                 if let Some(output) = self.output.as_mut() {
                     output.set_paused(false);
                 }
@@ -567,6 +610,7 @@ impl<T: QueueItem> Engine<T> {
         if let Some(output) = self.output.as_mut() {
             output.set_paused(true);
         }
+        self.quiet_since = Some(Instant::now());
         self.state.status = Status::Paused;
     }
 
@@ -895,6 +939,46 @@ mod tests {
     }
 
     #[test]
+    fn a_long_pause_releases_the_device_and_play_reopens_it() {
+        let mut r = Rig::new();
+        r.opener.script("a", vec![Step::Pcm(500)]);
+        r.replace(&["a"], 0);
+        r.pump(1);
+        r.engine.set_pause_release(Duration::from_millis(20));
+        r.engine.handle(Command::Pause);
+        assert!(r.device_open(), "a short pause keeps the device");
+        // The pause asks for one more pump; before it is old enough, that is all it gets.
+        assert!(r.engine.pump().is_some());
+        assert!(r.device_open(), "not yet");
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(
+            r.engine.pump(),
+            None,
+            "the device went, so nothing is left to wait for"
+        );
+        assert!(!r.device_open(), "a long pause lets the device go");
+        assert_eq!(r.status(), Status::Paused);
+        // Play reopens it from where the pause left off.
+        r.engine.handle(Command::Play);
+        assert!(r.device_open());
+        assert_eq!(r.status(), Status::Playing);
+        assert_eq!(r.opened().last(), Some(&o("a", 0)));
+    }
+
+    #[test]
+    fn a_stop_does_not_wait_for_the_pause_timer() {
+        let mut r = Rig::new();
+        r.opener.script("a", vec![Step::Pcm(500)]);
+        r.replace(&["a"], 0);
+        r.pump(1);
+        r.engine.set_pause_release(Duration::from_secs(3600));
+        r.engine.handle(Command::Stop);
+        assert!(!r.device_open(), "a stop releases at once, however short");
+        // And a stopped player is not waiting on the pause timer either.
+        assert_eq!(r.engine.pump(), None);
+    }
+
+    #[test]
     fn moving_the_queue_while_stopped_does_not_open_a_device() {
         let mut r = Rig::new();
         r.opener.script("a", vec![Step::Pcm(500)]);
@@ -990,7 +1074,10 @@ mod tests {
             Some(PlayerError::Network("down".into()))
         );
         assert_eq!(r.engine.state().position_ms, 40);
-        assert_eq!(r.engine.pump(), None);
+        assert!(
+            r.engine.pump().is_some(),
+            "a pause asks for one more pump, to release the device when it runs long"
+        );
         r.engine.handle(Command::Play);
         assert_eq!(r.opened(), vec![o("a", 0), o("a", 40)]);
         assert_eq!(r.status(), Status::Playing);
@@ -1219,7 +1306,7 @@ mod tests {
         assert_eq!(r.status(), Status::Playing);
         r.engine.handle(Command::Pause);
         assert_eq!(r.status(), Status::Paused);
-        assert_eq!(r.engine.pump(), None);
+        assert!(r.engine.pump().is_some(), "the pause schedules the release");
         r.engine.handle(Command::Toggle);
         assert_eq!(r.status(), Status::Playing);
     }
