@@ -30,7 +30,7 @@ pub mod resample;
 pub use crate::cpal::CpalOutputs;
 pub use engine::{
     AudioOutput, Command, Engine, Feed, FeedEvent, MAX_SKIPS, Opener, OutputFactory, PlayerError,
-    PlayerState, QueueItem, RESTART_AFTER_MS, Status, TrackError, Wait,
+    PlayerState, QueueItem, RELEASE_AFTER_PAUSE_MS, RESTART_AFTER_MS, Status, TrackError, Wait,
 };
 pub use file::FileOpener;
 pub use output::OutputConfig;

@@ -48,6 +48,8 @@ struct OutState {
     paused: bool,
     clears: u32,
     failed: Option<String>,
+    /// Set when the device is dropped, so a test can tell an open device from a released one.
+    dropped: bool,
 }
 
 /// The test's hold on a [`FakeOutput`] the engine owns.
@@ -78,6 +80,16 @@ impl OutputHandle {
     /// The device is gone.
     pub fn fail(&self, why: &str) {
         lock(&self.0).failed = Some(why.into());
+    }
+    /// The engine has let the device go.
+    pub fn is_dropped(&self) -> bool {
+        lock(&self.0).dropped
+    }
+}
+
+impl Drop for FakeOutput {
+    fn drop(&mut self) {
+        lock(&(self.0).0).dropped = true;
     }
 }
 
@@ -130,6 +142,13 @@ impl FakeOutputs {
     }
     pub fn open_count(&self) -> usize {
         lock(&self.0).opened.len()
+    }
+    /// Whether the last device is still held by the engine.
+    pub fn is_open(&self) -> bool {
+        match lock(&self.0).opened.last() {
+            Some(h) => !h.is_dropped(),
+            None => false,
+        }
     }
     /// The next `n` opens fail.
     pub fn refuse_next(&self, n: u32) {
