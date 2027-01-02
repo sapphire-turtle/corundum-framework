@@ -8,6 +8,14 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Other
+
+- *(deps)* android-activity 0.6.1 → 0.6.2. Its release carries the fix for the null `text_UTF8`
+  slice (#19, rust-mobile/android-activity#264), so the workspace's
+  `[profile.dev.package.android-activity] debug-assertions = false` escape hatch and the note in
+  `window::run_android`'s docs are gone. The focus-gated keyboard-text read stays: it reads
+  less, and the reset still reaches GameTextInput a frame late.
+
 ## [0.13.3](https://github.com/sapphire-turtle/corundum-framework/compare/v0.13.2...v0.13.3) - 2026-12-10
 
 ### Fixed
